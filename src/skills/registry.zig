@@ -9,6 +9,7 @@ const installer_mod = @import("installer.zig");
 const Installer = installer_mod.Installer;
 const manifest_mod = @import("manifest.zig");
 const ManifestParser = manifest_mod.ManifestParser;
+const skills_builtin = @import("builtin.zig");
 
 pub const SkillRegistry = struct {
     arena: std.heap.ArenaAllocator,
@@ -88,7 +89,7 @@ pub const SkillRegistry = struct {
         return null;
     }
 
-    pub fn installFromGithub(self: *SkillRegistry, owner: []const u8, repo: []const u8, skill_path: []const u8) ![]const u8 {
+    pub fn installFromGithub(self: *SkillRegistry, io: std.Io, owner: []const u8, repo: []const u8, skill_path: []const u8) ![]const u8 {
         const a = self.arena.allocator();
         var installer = try Installer.init(a);
         defer installer.deinit();
@@ -96,7 +97,7 @@ pub const SkillRegistry = struct {
         const dest = try installer.getSkillPath("github-placeholder");
         defer a.free(dest);
 
-        try installer.cloneFromGithub(owner, repo, dest);
+        try installer.cloneFromGithub(io, owner, repo, dest);
 
         _ = skill_path;
         return try self.installFromLocal(dest);
@@ -174,6 +175,26 @@ pub const SkillRegistry = struct {
 
     pub fn list(self: *SkillRegistry) @TypeOf(self.skills).ValueIterator {
         return self.skills.valueIterator();
+    }
+
+    pub fn listNames(self: *const SkillRegistry, allocator: std.mem.Allocator) ![][]const u8 {
+        if (self.skills.count() == 0) {
+            return dupeNameList(allocator, skills_builtin.builtinNames());
+        }
+
+        const out = try allocator.alloc([]const u8, @intCast(self.skills.count()));
+        var n: usize = 0;
+        errdefer {
+            for (out[0..n]) |item| allocator.free(item);
+            allocator.free(out);
+        }
+
+        var it = self.skills.keyIterator();
+        while (it.next()) |key| {
+            out[n] = try allocator.dupe(u8, key.*);
+            n += 1;
+        }
+        return out;
     }
 
     pub fn findByCommand(self: *const SkillRegistry, cmd: []const u8) ?*Skill {
@@ -283,6 +304,20 @@ pub const SkillRegistry = struct {
     }
 };
 
+fn dupeNameList(allocator: std.mem.Allocator, names: []const []const u8) ![][]const u8 {
+    const out = try allocator.alloc([]const u8, names.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |item| allocator.free(item);
+        allocator.free(out);
+    }
+    for (names) |name| {
+        out[n] = try allocator.dupe(u8, name);
+        n += 1;
+    }
+    return out;
+}
+
 test "skill registry init" {
     const alloc = std.testing.allocator;
     var registry = try SkillRegistry.init(alloc);
@@ -305,6 +340,24 @@ test "skill registry find by name empty" {
     defer registry.deinit();
 
     try std.testing.expect(registry.findByName("nonexistent") == null);
+}
+
+test "listNames empty registry returns builtin names" {
+    const alloc = std.testing.allocator;
+    var registry = try SkillRegistry.init(alloc);
+    defer registry.deinit();
+
+    const names = try registry.listNames(alloc);
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+
+    const expected = skills_builtin.builtinNames();
+    try std.testing.expectEqual(expected.len, names.len);
+    for (expected, names) |exp, got| {
+        try std.testing.expectEqualStrings(exp, got);
+    }
 }
 
 test "skill registry register builtin skills" {

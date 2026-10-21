@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 const array_list = std.array_list;
 const tokenizer_mod = @import("../utils/tokenizer.zig");
 const zeep_error = @import("../utils/error.zig");
@@ -155,9 +156,7 @@ pub const Reasonix = struct {
     }
 
     fn defaultTimeFn() i64 {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.REALTIME, &ts);
-        return ts.sec;
+        return host_io.wallSeconds();
     }
 
     pub fn deinit(self: *Self) void {

@@ -313,18 +313,16 @@ pub fn findModel(id: []const u8) ?Model {
     return null;
 }
 
-pub fn listModelsByProvider(provider_id: []const u8) []const Model {
-    var result: [model_catalog.len]Model = undefined;
+pub fn listModelsByProvider(provider_id: []const u8, out: []Model) []const Model {
     var count: usize = 0;
-
-    inline for (model_catalog) |m| {
+    for (model_catalog) |m| {
+        if (count >= out.len) break;
         if (std.mem.eql(u8, m.provider, provider_id)) {
-            result[count] = m;
+            out[count] = m;
             count += 1;
         }
     }
-
-    return result[0..count];
+    return out[0..count];
 }
 
 pub fn estimateCost(model: Model, input_tokens: u32, output_tokens: u32, cache_hit_ratio: f64) f64 {

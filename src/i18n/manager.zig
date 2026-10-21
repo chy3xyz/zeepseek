@@ -58,12 +58,19 @@ pub const I18nManager = struct {
 };
 
 fn localeFromName(name: []const u8) Locale {
-    const lower = std.ascii.toLowerString(name);
-    if (std.mem.eql(u8, lower, "en") or std.mem.eql(u8, lower, "english")) return .en;
-    if (std.mem.eql(u8, lower, "ja") or std.mem.eql(u8, lower, "japanese") or std.mem.eql(u8, lower, "日本語")) return .ja;
-    if (std.mem.eql(u8, lower, "zh") or std.mem.eql(u8, lower, "zh-hans") or std.mem.eql(u8, lower, "zh_hans") or std.mem.eql(u8, lower, "chinese") or std.mem.eql(u8, lower, "简体中文")) return .zh_Hans;
-    if (std.mem.eql(u8, lower, "pt") or std.mem.eql(u8, lower, "pt-br") or std.mem.eql(u8, lower, "pt_br") or std.mem.eql(u8, lower, "portuguese") or std.mem.eql(u8, lower, "português")) return .pt_BR;
+    if (eqlIgnoreCase(name, "en") or eqlIgnoreCase(name, "english")) return .en;
+    if (eqlIgnoreCase(name, "ja") or eqlIgnoreCase(name, "japanese") or std.mem.eql(u8, name, "日本語")) return .ja;
+    if (eqlIgnoreCase(name, "zh") or eqlIgnoreCase(name, "zh-hans") or eqlIgnoreCase(name, "zh_hans") or eqlIgnoreCase(name, "chinese") or std.mem.eql(u8, name, "简体中文")) return .zh_Hans;
+    if (eqlIgnoreCase(name, "pt") or eqlIgnoreCase(name, "pt-br") or eqlIgnoreCase(name, "pt_br") or eqlIgnoreCase(name, "portuguese") or std.mem.eql(u8, name, "português")) return .pt_BR;
     return .en;
+}
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+    }
+    return true;
 }
 
 test "i18n init" {

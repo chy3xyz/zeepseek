@@ -3,6 +3,9 @@ const ProviderManager = @import("../providers/manager.zig").ProviderManager;
 const Sandbox = @import("../utils/sandbox.zig").Sandbox;
 
 const session_catalog = @import("../storage/session_catalog.zig");
+const journal_mod = @import("../storage/journal.zig");
+const models_catalog = @import("../providers/models.zig");
+const SkillRegistry = @import("../skills/registry.zig").SkillRegistry;
 
 pub const CommandKind = enum {
     instant,
@@ -90,6 +93,10 @@ pub const Result = union(enum) {
     confirm: ConfirmPrompt,
     run_doctor,
     show_sessions_picker: SessionPickerInit,
+    journal_write: struct { kind: journal_mod.Kind, text: []const u8 },
+    journal_list: journal_mod.Kind,
+    run_rsi,
+    spawn_subagent: []const u8,
 };
 
 const commands_table = [_]Command{
@@ -106,8 +113,8 @@ const commands_table = [_]Command{
     .{ .id = "context", .label = "/context", .desc = "Show context usage statistics", .kind = .output },
     .{ .id = "status", .label = "/status", .desc = "Show system status", .kind = .output },
     .{ .id = "compact", .label = "/compact", .desc = "Compact conversation context" },
-    .{ .id = "note", .label = "/note", .desc = "Manage notes", .kind = .insert },
-    .{ .id = "memory", .label = "/memory", .desc = "Manage agent memory", .kind = .insert },
+    .{ .id = "note", .label = "/note", .desc = "Save or list notes", .kind = .instant },
+    .{ .id = "memory", .label = "/memory", .desc = "Save or list agent memory", .kind = .instant },
     .{ .id = "subagents", .label = "/subagents", .desc = "Show sub-agent panel" },
     .{ .id = "theme", .label = "/theme", .desc = "Switch color theme", .kind = .prompt },
     .{ .id = "think", .label = "/think", .desc = "Toggle reasoning visibility" },
@@ -121,6 +128,7 @@ const commands_table = [_]Command{
     .{ .id = "sandbox", .label = "/sandbox", .desc = "Show sandbox status", .kind = .output },
     .{ .id = "providers", .label = "/providers", .desc = "List configured providers", .kind = .output },
     .{ .id = "doctor", .label = "/doctor", .desc = "Run health checks (build, config, network, storage, sandbox)", .kind = .output },
+    .{ .id = "rsi", .label = "/rsi", .desc = "Run one Harness² self-improvement step", .kind = .instant },
 };
 
 pub const Dispatcher = struct {
@@ -153,7 +161,11 @@ pub const Dispatcher = struct {
         if (std.mem.eql(u8, id, "tools")) return .toggle_tools;
         if (std.mem.eql(u8, id, "top")) return .scroll_top;
         if (std.mem.eql(u8, id, "bottom")) return .scroll_bottom;
-        if (std.mem.eql(u8, id, "subagents")) return .toggle_subagents;
+        if (std.mem.eql(u8, id, "subagents")) {
+            if (args.len == 0) return .toggle_subagents;
+            return .{ .spawn_subagent = try ctx.allocator.dupe(u8, args) };
+        }
+        if (std.mem.eql(u8, id, "rsi")) return .run_rsi;
 
         if (std.mem.eql(u8, id, "model")) {
             if (args.len == 0) {
@@ -196,8 +208,11 @@ pub const Dispatcher = struct {
         if (std.mem.eql(u8, id, "sandbox")) return try handleSandbox(ctx);
         if (std.mem.eql(u8, id, "doctor")) return .run_doctor;
 
-        if (std.mem.eql(u8, id, "note")) return .{ .set_input = try ctx.allocator.dupe(u8, "/note ") };
-        if (std.mem.eql(u8, id, "memory")) return .{ .set_input = try ctx.allocator.dupe(u8, "/memory ") };
+        if (std.mem.eql(u8, id, "note") or std.mem.eql(u8, id, "memory")) {
+            const kind: journal_mod.Kind = if (std.mem.eql(u8, id, "note")) .note else .memory;
+            if (args.len == 0) return .{ .journal_list = kind };
+            return .{ .journal_write = .{ .kind = kind, .text = try ctx.allocator.dupe(u8, args) } };
+        }
 
         return error.UnknownCommand;
     }
@@ -273,14 +288,18 @@ fn handleWorkspace(ctx: CommandContext) !Result {
 
 fn handleModels(ctx: CommandContext) !Result {
     var rows: std.ArrayList([]const []const u8) = .empty;
-    defer {
+    errdefer {
         for (rows.items) |row| freeRow(ctx.allocator, row);
         rows.deinit(ctx.allocator);
     }
 
-    try rows.append(ctx.allocator, try dupeRow(ctx.allocator, &.{ "deepseek-chat", "V4 Flash (default)" }));
-    try rows.append(ctx.allocator, try dupeRow(ctx.allocator, &.{ "deepseek-v4-pro", "V4 Pro" }));
-    try rows.append(ctx.allocator, try dupeRow(ctx.allocator, &.{ "deepseek-reasoner", "Reasoning model" }));
+    var matched: [models_catalog.model_catalog.len]models_catalog.Model = undefined;
+    const models = models_catalog.listModelsByProvider(ctx.provider, &matched);
+    const shown = if (models.len > 0) models else &models_catalog.model_catalog;
+    for (shown) |m| {
+        const row = try dupeRow(ctx.allocator, &.{ m.id, m.name });
+        try rows.append(ctx.allocator, row);
+    }
 
     return .{ .show_table = .{
         .title = "Available models",
@@ -290,20 +309,12 @@ fn handleModels(ctx: CommandContext) !Result {
 }
 
 fn handleSkills(ctx: CommandContext) !Result {
-    var items: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (items.items) |it| ctx.allocator.free(it);
-        items.deinit(ctx.allocator);
-    }
-
-    const names = [_][]const u8{ "health", "investigate", "design-review" };
-    for (names) |name| {
-        try items.append(ctx.allocator, try ctx.allocator.dupe(u8, name));
-    }
-
+    var registry = try SkillRegistry.init(ctx.allocator);
+    defer registry.deinit();
+    const names = try registry.listNames(ctx.allocator);
     return .{ .show_list = .{
         .title = "Registered skills",
-        .items = try items.toOwnedSlice(ctx.allocator),
+        .items = names,
     } };
 }
 

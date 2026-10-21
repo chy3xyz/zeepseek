@@ -11,6 +11,7 @@
 //!   - help overlay     (overlay)
 
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 const zz = @import("zigzag");
 const cc = @import("c");
 const stream_client_mod = @import("../net/stream_client.zig");
@@ -25,7 +26,6 @@ const ProviderConfig = @import("../providers/manager.zig").ProviderConfig;
 const I18nManager = @import("../i18n/manager.zig").I18nManager;
 const Sandbox = @import("../utils/sandbox.zig").Sandbox;
 const subagent_mod = @import("../agent/subagent.zig");
-const skills_registry = @import("../skills/registry.zig");
 const session_manager = @import("../storage/session_manager.zig");
 const ContextManager = @import("../dispatch/context_manager.zig").ContextManager;
 const ImmutablePrefix = @import("../dispatch/context_manager.zig").ImmutablePrefix;
@@ -37,6 +37,10 @@ const doctor = @import("../utils/doctor.zig");
 
 // ── Session catalog access ────────────────────────────────────────────
 const session_catalog = @import("../storage/session_catalog.zig");
+const journal_mod = @import("../storage/journal.zig");
+const side_git_mod = @import("../workspace/side_git.zig");
+const rsi_mod = @import("../rsi/mod.zig");
+const localeFromEnvlang = @import("../i18n/strings.zig").localeFromEnvlang;
 
 const join = zz.join;
 
@@ -139,7 +143,7 @@ fn renderMarkdownAnsi(buf: *std.ArrayList(u8), a: std.mem.Allocator, text: []con
         if (line.len >= 3 and std.mem.allEqual(u8, line, '-')) {
             appendFmt(buf, a, "{s}", .{D});
             var col: u16 = 0;
-            while (col < width) : (col += 1) { buf.appendSlice(a, "x") catch {}; }
+            while (col < width) : (col += 1) { buf.appendSlice(a, "─") catch {}; }
             appendFmt(buf, a, "{s}\n", .{R});
             continue;
         }
@@ -439,7 +443,7 @@ pub const Role = enum {
     }
     pub fn color(self: Role) []const u8 {
         return switch (self) {
-            .user => Pal.blue,
+            .user => Pal.user_ink,
             .assistant => Pal.fg,
             .system => Pal.mauve,
             .tool => Pal.yellow,
@@ -531,6 +535,48 @@ test "utf8SafePrefixLen returns whole string when max exceeds length" {
     try std.testing.expectEqual(@as(usize, 0), utf8SafePrefixLen("", 30));
 }
 
+fn drainQueue(queue: *std.ArrayList(u8), pos: *usize, alloc: std.mem.Allocator, max_bytes: usize) ?[]const u8 {
+    if (pos.* > queue.items.len) pos.* = queue.items.len;
+    const rest = queue.items[pos.*..];
+    if (rest.len == 0) return null;
+    const n = displayChunkLen(rest, max_bytes);
+    if (n == 0) return null;
+    const result = alloc.dupe(u8, rest[0..n]) catch return null;
+    pos.* += n;
+    if (pos.* >= 2048 or pos.* == queue.items.len) {
+        const keep_len = queue.items.len - pos.*;
+        std.mem.copyForwards(u8, queue.items[0..keep_len], queue.items[pos.*..]);
+        queue.shrinkRetainingCapacity(keep_len);
+        pos.* = 0;
+    }
+    return result;
+}
+
+/// Like `utf8SafePrefixLen`, but if the cut lands mid-word, extend it to the
+/// next ASCII break within 24 bytes so the transcript doesn't reflow on
+/// every tick.
+fn displayChunkLen(s: []const u8, max_bytes: usize) usize {
+    const n = utf8SafePrefixLen(s, max_bytes);
+    if (n == 0 or n >= s.len) return n;
+    const limit = @min(s.len, n + 24);
+    var i: usize = n;
+    while (i < limit) {
+        const c = s[i];
+        if (c < 0x80 and (c == ' ' or c == '\n' or c == '\t' or c == '.' or c == ',' or c == ';' or c == ':' or c == '!' or c == '?')) {
+            return i + 1;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        if (i + len > limit) break;
+        i += len;
+    }
+    return n;
+}
+
+test "displayChunkLen prefers the next word break" {
+    try std.testing.expectEqual(@as(usize, 6), displayChunkLen("hello world", 4));
+    try std.testing.expectEqual(@as(usize, 3), displayChunkLen("你好世界", 4));
+}
+
 test "utf8SafePrefixLen backs up over continuation bytes" {
     // "你好世界" = 你(3) 好(3) 世(3) 界(3) = 12 bytes
     const s = "你好世界";
@@ -544,7 +590,9 @@ test "utf8SafePrefixLen backs up over continuation bytes" {
 
 const StreamState = struct {
     content_queue: std.ArrayList(u8) = .empty,
+    content_pos: usize = 0,
     reasoning_queue: std.ArrayList(u8) = .empty,
+    reasoning_pos: usize = 0,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     has_tool_calls: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     tool_call_json: std.ArrayList(u8) = .empty,
@@ -552,10 +600,18 @@ const StreamState = struct {
     total_content_len: usize = 0,
     fallback_content: ?[]const u8 = null,
     alloc: std.mem.Allocator = undefined,
+    /// Heap allocator used only while `locked` is held. The network thread
+    /// must not touch the UI allocator; this one is private to the queue.
+    gpa: ?*std.heap.DebugAllocator(.{}) = null,
+    owner: std.mem.Allocator = std.heap.page_allocator,
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn init(alloc: std.mem.Allocator) StreamState {
-        return .{ .alloc = alloc };
+    fn init(owner: std.mem.Allocator) StreamState {
+        const gpa = owner.create(std.heap.DebugAllocator(.{})) catch {
+            return .{ .alloc = std.heap.page_allocator, .gpa = null, .owner = owner };
+        };
+        gpa.* = .init;
+        return .{ .alloc = gpa.allocator(), .gpa = gpa, .owner = owner };
     }
 
     fn lock(self: *StreamState) void {
@@ -577,6 +633,7 @@ const StreamState = struct {
         self.lock();
         defer self.unlock();
         self.content_queue.clearRetainingCapacity();
+        self.content_pos = 0;
         self.total_content_len = 0;
     }
 
@@ -615,32 +672,22 @@ const StreamState = struct {
         self.done.store(true, .release);
     }
 
+    fn contentPending(self: *StreamState) usize {
+        self.lock();
+        defer self.unlock();
+        return self.content_queue.items.len -| self.content_pos;
+    }
+
     fn drainContent(self: *StreamState, alloc: std.mem.Allocator, max_bytes: usize) ?[]const u8 {
         self.lock();
         defer self.unlock();
-        if (self.content_queue.items.len == 0) return null;
-        const n = utf8SafePrefixLen(self.content_queue.items, max_bytes);
-        if (n == 0) return null;
-        const result = alloc.dupe(u8, self.content_queue.items[0..n]) catch return null;
-        var removed: usize = 0;
-        while (removed < n) : (removed += 1) {
-            _ = self.content_queue.orderedRemove(0);
-        }
-        return result;
+        return drainQueue(&self.content_queue, &self.content_pos, alloc, max_bytes);
     }
 
     fn drainReasoning(self: *StreamState, alloc: std.mem.Allocator, max_bytes: usize) ?[]const u8 {
         self.lock();
         defer self.unlock();
-        if (self.reasoning_queue.items.len == 0) return null;
-        const n = utf8SafePrefixLen(self.reasoning_queue.items, max_bytes);
-        if (n == 0) return null;
-        const result = alloc.dupe(u8, self.reasoning_queue.items[0..n]) catch return null;
-        var removed: usize = 0;
-        while (removed < n) : (removed += 1) {
-            _ = self.reasoning_queue.orderedRemove(0);
-        }
-        return result;
+        return drainQueue(&self.reasoning_queue, &self.reasoning_pos, alloc, max_bytes);
     }
 
     fn isDone(self: *StreamState) bool {
@@ -660,6 +707,10 @@ const StreamState = struct {
         self.tool_call_json.deinit(self.alloc);
         if (self.error_msg) |m| self.alloc.free(m);
         if (self.fallback_content) |c| self.alloc.free(c);
+        if (self.gpa) |gpa| {
+            _ = gpa.deinit();
+            self.owner.destroy(gpa);
+        }
     }
 };
 
@@ -710,12 +761,21 @@ pub const App = struct {
         clear,
         new,
         compact,
+        tool,
+    };
+
+    const PendingTool = struct {
+        name: []u8,
+        args: []u8,
     };
 
     // --- Chat state
     messages: std.ArrayList(ChatMsg),
     alloc: std.mem.Allocator,
     scroll_offset: u16,
+    /// Painted scroll position. `scroll_offset` is the target; each tick
+    /// eases this toward it so wheel and page keys don't jump.
+    scroll_visual: u16 = 0,
     auto_scroll: bool,
     streaming_idx: ?usize,
 
@@ -725,6 +785,8 @@ pub const App = struct {
 
     // --- UI overlays
     palette: zz.components.CommandPalette,
+    /// ZigZag's CommandPalette no longer tracks visibility; the app does.
+    palette_open: bool = false,
     show_thinking: bool,
 
     // --- Search state
@@ -741,6 +803,7 @@ pub const App = struct {
 
     // --- Sub-agent panel
     show_subagents: bool,
+    fleet_collapsed: bool = false,
     subagents: std.ArrayList(SubAgent),
 
     // --- Theme
@@ -782,6 +845,7 @@ pub const App = struct {
     width: u16,
     height: u16,
     cursor_visible: bool,
+    anim_tick: u32 = 0,
 
     // --- Render cache
     // The chat text is split into a cached "history" (messages[0..streaming_idx))
@@ -827,6 +891,22 @@ pub const App = struct {
     // --- Confirm modal for destructive commands
     confirm_modal: zz.components.Modal = undefined,
     confirm_action: ?ConfirmAction = null,
+    pending_tools: std.ArrayList(PendingTool) = .empty,
+    tool_result_buf: std.ArrayList(u8) = .empty,
+    tool_prompt_body: ?[]u8 = null,
+    journal: ?journal_mod.Journal = null,
+    side_git: ?side_git_mod.SideGit = null,
+    rsi_engine: ?rsi_mod.Engine = null,
+    rsi_full: ?[]u8 = null,
+    scheduler: ?subagent_mod.SubAgentScheduler = null,
+    compact_busy: std.atomic.Value(bool) = .init(false),
+    compact_ready: std.atomic.Value(bool) = .init(false),
+    compact_reply: ?[]u8 = null,
+    sub_busy: std.atomic.Value(bool) = .init(false),
+    sub_ready: std.atomic.Value(bool) = .init(false),
+    sub_reply: ?[]u8 = null,
+    sub_reply_id: ?[]u8 = null,
+    sub_sched_id: u32 = 0,
 
     // --- Elm Interface
 
@@ -835,6 +915,7 @@ pub const App = struct {
             .messages = .empty,
             .alloc = undefined,
             .scroll_offset = 0,
+            .scroll_visual = 0,
             .auto_scroll = true,
             .streaming_idx = null,
             .text_input = zz.components.TextInput.init(ctx.persistent_allocator),
@@ -843,9 +924,11 @@ pub const App = struct {
                 ta.setSize(if (self.width > 6) self.width - 6 else 60, 3);
                 ta.placeholder = "Type a message, or / for commands";
                 ta.word_wrap = true;
+                ta.text_style = ta.text_style.bold(true).fg(zz.Color.fromRgb(0, 42, 128));
                 break :blk ta;
             },
             .palette = zz.components.CommandPalette.init(ctx.persistent_allocator) catch unreachable,
+            .palette_open = false,
             .model_picker = zz.components.List([]const u8).init(ctx.persistent_allocator),
             .provider_picker = zz.components.List([]const u8).init(ctx.persistent_allocator),
             .sessions_picker = zz.components.List([]const u8).init(ctx.persistent_allocator),
@@ -887,6 +970,7 @@ pub const App = struct {
             .width = 80,
             .height = 24,
             .cursor_visible = true,
+            .anim_tick = 0,
             .history_generation = 0,
             .cached_history_text = null,
             .cached_history_width = 0,
@@ -910,6 +994,10 @@ pub const App = struct {
         };
         // Try loading saved API key from disk
         self.loadSavedApiKey();
+        if (std.c.getenv("LANG")) |raw| {
+            self.i18n.setLocale(localeFromEnvlang(std.mem.sliceTo(raw, 0)));
+        }
+        self.text_area.placeholder = self.i18n.t().prompt_placeholder;
         self.init_batch = .{ .enter_alt_screen, zz.Cmd(Msg).everyMs(30) };
         return .{ .batch = &self.init_batch };
     }
@@ -921,11 +1009,11 @@ pub const App = struct {
         const home = std.mem.sliceTo(home_ptr, 0);
         var path_buf: [512:0]u8 = undefined;
         _ = std.fmt.bufPrintSentinel(&path_buf, "{s}/.zeepseek/apikey", .{home}, 0) catch return;
-        const fd = std.c.open(&path_buf, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = host_io.open(&path_buf, .{}, 0);
         if (fd < 0) return;
-        defer _ = std.c.close(fd);
+        defer _ = host_io.close(fd);
         var file_buf: [512]u8 = undefined;
-        const n = std.c.read(fd, &file_buf, file_buf.len);
+        const n = host_io.read(fd, &file_buf, file_buf.len);
         if (n <= 0) return;
         const trimmed = std.mem.trim(u8, file_buf[0..@intCast(n)], &.{ ' ', '\n', '\r' });
         if (trimmed.len > 0) {
@@ -1048,6 +1136,16 @@ pub const App = struct {
         self.text_area.viewport_col = 0;
     }
 
+    fn openPalette(self: *App) void {
+        self.palette.clear() catch {};
+        self.palette_open = true;
+    }
+
+    fn closePalette(self: *App) void {
+        self.palette.clear() catch {};
+        self.palette_open = false;
+    }
+
     pub fn update(self: *App, msg: Msg, ctx: *zz.Context) zz.Cmd(Msg) {
         // Use persistent allocator for model state (survives frame resets)
         self.alloc = ctx.persistent_allocator;
@@ -1056,7 +1154,7 @@ pub const App = struct {
         if (!self.subsystems_initialized) {
             self.subsystems_initialized = true;
             self.text_input.setPrompt("> ");
-            self.text_input.setPlaceholder("Type a message, or / for commands");
+            self.text_input.setPlaceholder(self.i18n.t().prompt_placeholder);
             self.text_input.setWidth(self.width - 6);
             // Auto-restore the previous session before any UI is drawn,
             // so the user comes back to the conversation they were in.
@@ -1125,8 +1223,11 @@ pub const App = struct {
             .save_session => self.saveSession(),
             .load_session => |path| self.loadSession(path),
             .tick => |t| {
+                self.anim_tick +%= 1;
                 self.cursor_visible = (t.timestamp / 500_000_000) % 2 == 0; // blink every 500ms
+                self.easeScroll();
                 self.pollStream();
+                self.pollBackgroundJobs();
                 // Update context/cache metrics
                 if (self.cache_loop) |cl| {
                     self.tokens_used = cl.context.totalTokens();
@@ -1154,22 +1255,51 @@ pub const App = struct {
     // ═════════════════════════════════════════════════════════════════
 
     fn onMouse(self: *App, ev: zz.MouseEvent) zz.Cmd(Msg) {
+        const step: u16 = if (ev.modifiers.shift) 8 else 2;
         switch (ev.button) {
-            .wheel_up => {
-                self.scroll_offset +|= 3;
-                self.auto_scroll = false;
-            },
-            .wheel_down => {
-                if (self.scroll_offset > 3) {
-                    self.scroll_offset -= 3;
-                } else {
-                    self.scroll_offset = 0;
-                    self.auto_scroll = true;
-                }
-            },
+            .wheel_up => self.nudgeScroll(step),
+            .wheel_down => self.nudgeScroll(-@as(i32, step)),
             else => {},
         }
         return .none;
+    }
+
+    /// Positive moves toward older lines. Reaching the live bottom turns
+    /// auto-scroll back on and snaps the painted position.
+    fn nudgeScroll(self: *App, delta: i32) void {
+        if (delta > 0) {
+            self.scroll_offset +|= @intCast(delta);
+            self.auto_scroll = false;
+            return;
+        }
+        const step: u16 = @intCast(-delta);
+        if (self.scroll_offset > step) {
+            self.scroll_offset -= step;
+            self.auto_scroll = false;
+        } else {
+            self.scroll_offset = 0;
+            self.scroll_visual = 0;
+            self.auto_scroll = true;
+        }
+    }
+
+    fn easeScroll(self: *App) void {
+        if (self.auto_scroll) {
+            self.scroll_offset = 0;
+            self.scroll_visual = 0;
+            return;
+        }
+        if (self.scroll_visual == self.scroll_offset) return;
+        const dist: u16 = if (self.scroll_visual > self.scroll_offset)
+            self.scroll_visual - self.scroll_offset
+        else
+            self.scroll_offset - self.scroll_visual;
+        const step: u16 = @max(1, dist / 3);
+        if (self.scroll_visual > self.scroll_offset) {
+            self.scroll_visual -|= step;
+        } else {
+            self.scroll_visual +|= step;
+        }
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -1193,12 +1323,18 @@ pub const App = struct {
                                     .clear => self.rotateSession(),
                                     .new => self.rotateSession(),
                                     .compact => self.compactContext(),
+                                    .tool => self.approvePendingTool(),
                                 }
                             }
+                        } else if (self.confirm_action == .tool) {
+                            self.denyPendingTools();
                         }
                         self.confirm_action = null;
                     },
-                    .dismissed => self.confirm_action = null,
+                    .dismissed => {
+                        if (self.confirm_action == .tool) self.denyPendingTools();
+                        self.confirm_action = null;
+                    },
                 }
             }
             return .none;
@@ -1283,14 +1419,14 @@ pub const App = struct {
         }
 
         // --- Palette overlay
-        if (self.palette.isOpen()) {
+        if (self.palette_open) {
             const result = self.palette.handleKey(key) catch .ignored;
             switch (result) {
                 .accepted => if (self.palette.selected()) |cmd| {
-                    self.palette.close();
+                    self.closePalette();
                     self.executeSlashCommand(cmd.id, "");
                 },
-                .cancelled => self.palette.close(),
+                .cancelled => self.closePalette(),
                 .consumed, .ignored => {},
             }
             return .none;
@@ -1358,8 +1494,9 @@ pub const App = struct {
                 'c' => { self.should_quit = true; return .none; },
                 'f' => { self.search_active = true; self.search_query.clearRetainingCapacity(); },
                 's' => { self.show_subagents = !self.show_subagents; },
+                'b' => { self.fleet_collapsed = !self.fleet_collapsed; },
                 'o' => { if (self.messages.items.len > 0) { self.detail_idx = self.messages.items.len - 1; self.updateDetailModal(); self.detail_modal.show(); } },
-                'p' => self.palette.open(),
+                'p' => self.openPalette(),
                 'n' => self.show_thinking = !self.show_thinking,
                 't' => self.cycleTheme(),
                 else => {},
@@ -1379,7 +1516,7 @@ pub const App = struct {
 
         // --- / at start of input opens palette; otherwise type as normal
         if (k == .char and k.char == '/' and self.mainInputIsEmpty()) {
-            self.palette.open();
+            self.openPalette();
             return .none;
         }
 
@@ -1390,14 +1527,37 @@ pub const App = struct {
             return .none;
         }
 
-        // --- Scroll keys (when input empty)
+        // Page keys always move the transcript, even while a draft is open.
+        // Arrows scroll only when the composer is empty, and they move
+        // toward older lines on Up.
+        if (k == .page_up or (m.ctrl and k == .up)) {
+            self.nudgeScroll(if (k == .page_up) 6 else 1);
+            return .none;
+        }
+        if (k == .page_down or (m.ctrl and k == .down)) {
+            self.nudgeScroll(if (k == .page_down) -6 else -1);
+            return .none;
+        }
+        if (k == .home and (self.mainInputIsEmpty() or m.ctrl)) {
+            self.scroll_offset = std.math.maxInt(u16);
+            self.auto_scroll = false;
+            return .none;
+        }
+        if (k == .end and (self.mainInputIsEmpty() or m.ctrl)) {
+            self.scroll_offset = 0;
+            self.scroll_visual = 0;
+            self.auto_scroll = true;
+            return .none;
+        }
         if (self.mainInputIsEmpty()) {
-            if (k == .up) { if (self.scroll_offset > 0) self.scroll_offset -= 1; self.auto_scroll = false; return .none; }
-            if (k == .down) { self.scroll_offset += 1; return .none; }
-            if (k == .page_up) { self.scroll_offset -|= 10; self.auto_scroll = false; return .none; }
-            if (k == .page_down) { self.scroll_offset +|= 10; return .none; }
-            if (k == .home) { self.scroll_offset = 0; self.auto_scroll = false; return .none; }
-            if (k == .end) { self.scroll_offset = 0; self.auto_scroll = true; return .none; }
+            if (k == .up) {
+                self.nudgeScroll(1);
+                return .none;
+            }
+            if (k == .down) {
+                self.nudgeScroll(-1);
+                return .none;
+            }
         }
 
         // --- Enter: plain Enter submits, Shift/Ctrl/Alt+Enter inserts newline
@@ -1470,6 +1630,7 @@ pub const App = struct {
         self.mainInputClear();
         self.auto_scroll = true;
         self.scroll_offset = 0;
+        self.scroll_visual = 0;
         self.turn += 1;
 
         // Start streaming if API key is available
@@ -1578,9 +1739,10 @@ pub const App = struct {
 
         // Build context for the streaming request. Prefer the managed/folded
         // context maintained by cache_loop; fall back to recent UI messages.
+        const page = std.heap.page_allocator;
         const ctx_slice: []const stream_client_mod.CtxItem = blk: {
             if (self.cache_loop) |cl| {
-                if (self.buildStreamingContext(self.alloc, cl)) |items| {
+                if (self.buildStreamingContext(page, cl)) |items| {
                     break :blk items;
                 }
             }
@@ -1591,9 +1753,9 @@ pub const App = struct {
                 const role_str: []const u8 = switch (m.role) {
                     .user => "user", .assistant => "assistant", .system => "system", .tool => "tool",
                 };
-                items.append(self.alloc, .{ .role = role_str, .content = m.content }) catch {};
+                items.append(page, .{ .role = role_str, .content = m.content }) catch {};
             }
-            break :blk items.toOwnedSlice(self.alloc) catch &.{};
+            break :blk items.toOwnedSlice(page) catch &.{};
         };
         // When using the managed context, the latest user message is already
         // included, so pass an empty prompt to avoid duplication.
@@ -1604,23 +1766,26 @@ pub const App = struct {
         const model = self.provider_mgr.resolveModel(self.provider);
         const endpoint = self.provider_mgr.resolveEndpoint(self.provider);
         const cache_decision = self.cacheDecision();
-        const system_prompt = if (self.cache_loop) |cl| cl.prefix.system_prompt else "";
+        const system_prompt = self.streamingSystemPrompt();
         const reasoning_effort: ?[]const u8 = if (self.cache_loop) |cl|
             (if (cl.reasoning_effort.len > 0) cl.reasoning_effort else null)
         else
             null;
 
         const thread = std.Thread.spawn(.{}, struct {
-            fn run(api_k: []const u8, prompt: []const u8, ctx: []const stream_client_mod.CtxItem, mdl: []const u8, ep: []const u8, cache_d: CacheDecision, sys: []const u8, reason: ?[]const u8, a: std.mem.Allocator, sio: std.Io, state: *StreamState) void {
-                defer a.free(ctx);
+            fn run(api_k: []const u8, prompt: []const u8, ctx: []const stream_client_mod.CtxItem, mdl: []const u8, ep: []const u8, cache_d: CacheDecision, sys: []const u8, reason: ?[]const u8, sio: std.Io, state: *StreamState) void {
+                defer if (ctx.len != 0) std.heap.page_allocator.free(ctx);
+                var net_gpa: std.heap.DebugAllocator(.{}) = .init;
+                defer _ = net_gpa.deinit();
+                const net = net_gpa.allocator();
                 const debug_stream = std.c.getenv("ZEEPSEEK_DEBUG_STREAM") != null;
-                var client = stream_client_mod.DeepSeekStreamClient.init(a, sio, null, null);
+                var client = stream_client_mod.DeepSeekStreamClient.init(net, sio, null, null);
                 client.endpoint = ep;
                 defer client.deinit();
 
                 var stream = client.streamMessage(api_k, prompt, ctx, mdl, cache_d, sys, reason) catch |err| {
                     if (err == error.HttpError and client.last_http_status != 0) {
-                        const detail = std.fmt.allocPrint(a, "HTTP {d}: {s}", .{
+                        const detail = std.fmt.allocPrint(net, "HTTP {d}: {s}", .{
                             client.last_http_status,
                             client.last_http_body orelse "",
                         }) catch {
@@ -1630,7 +1795,7 @@ pub const App = struct {
                         };
                         if (debug_stream) std.debug.print("[zeepseek stream] {s}\n", .{detail});
                         state.setError(detail);
-                        a.free(detail);
+                        net.free(detail);
                     } else {
                         if (debug_stream) std.debug.print("[zeepseek stream] error: {s}\n", .{@errorName(err)});
                         state.setError(@errorName(err));
@@ -1653,12 +1818,12 @@ pub const App = struct {
                             // The chunk slice is allocated by StreamIterator and
                             // transferred to us; pushContent copies it into the
                             // queue, so we own the original and must free it.
-                            a.free(c);
+                            net.free(c);
                         },
                         .reasoning => |r| {
                             if (debug_stream) std.debug.print("[zeepseek stream] reasoning chunk len={d}\n", .{r.len});
                             state.pushReasoning(r);
-                            a.free(r);
+                            net.free(r);
                         },
                     }
                 }
@@ -1691,7 +1856,7 @@ pub const App = struct {
                         break :blk null;
                     };
                     if (fallback) |full| {
-                        defer a.free(full);
+                        defer net.free(full);
                         if (debug_stream) std.debug.print("[zeepseek stream] sync fallback returned {d} bytes\n", .{full.len});
                         if (full.len > state.total_content_len) {
                             state.setFallbackContent(full);
@@ -1701,7 +1866,7 @@ pub const App = struct {
 
                 state.setDone();
             }
-        }.run, .{ api_key, prompt_to_send, ctx_slice, model, endpoint, cache_decision, system_prompt, reasoning_effort, self.alloc, self.io, ss }) catch {
+        }.run, .{ api_key, prompt_to_send, ctx_slice, model, endpoint, cache_decision, system_prompt, reasoning_effort, self.io, ss }) catch {
             ss.setError("Failed to spawn thread");
             return;
         };
@@ -1723,14 +1888,10 @@ pub const App = struct {
     fn pollStream(self: *App) void {
         const ss = self.stream_state orelse return;
 
-        // Rate-limit the display drain so fast-streaming models (e.g.
-        // deepseek-v4-flash) don't dump the entire response into the UI in
-        // a single tick. We reveal a small UTF-8-safe chunk per tick; the
-        // queue keeps accumulating in the background and is fully drained
-        // by the time streaming completes, so the final content is correct.
-        // Throughput = DRAIN_BYTES_PER_TICK / TICK_MS ≈ 30/30ms = 1KB/s,
-        // which reads like natural typing.
-        const DRAIN_BYTES_PER_TICK: usize = 30;
+        // Reveal a short chunk per tick, and catch up when the model is
+        // ahead of the paint rate so a long reply doesn't crawl.
+        const pending = ss.contentPending();
+        const DRAIN_BYTES_PER_TICK: usize = if (pending > 1600) 320 else if (pending > 480) 128 else 64;
 
         // Drain content
         if (ss.drainContent(self.alloc, DRAIN_BYTES_PER_TICK)) |content| {
@@ -1778,7 +1939,7 @@ pub const App = struct {
 
             // If the queue (fallback text or late stream bytes) still has
             // content waiting to be revealed, hold off on finalizing.
-            if (ss.content_queue.items.len > 0) return;
+            if (ss.contentPending() > 0) return;
 
             // Check for tool calls BEFORE marking done
             const has_tc = ss.has_tool_calls.load(.acquire);
@@ -1867,70 +2028,125 @@ pub const App = struct {
 
         if (parse_result.calls.len == 0) return;
 
-        // Get working directory
-        const cwd_ptr = std.c.getenv("PWD") orelse ".";
-        const cwd = std.mem.sliceTo(cwd_ptr, 0);
-
-        // Execute each tool call and collect results
-        var tool_results = std.ArrayList(u8).empty;
-        defer tool_results.deinit(self.alloc);
-
+        self.tool_result_buf.clearRetainingCapacity();
         for (parse_result.calls) |call| {
-            // Notify UI about tool call
             self.onToolStart(call.name, call.arguments);
             if (debug_tools) std.debug.print("[zeepseek tools] call: {s} args={s}\n", .{ call.name, call.arguments });
-
-            // Execute the tool
-            const result = self.executeToolCall(call.name, call.arguments, cwd);
-            const success = result.len > 0 and !std.mem.startsWith(u8, result, "Error:");
-            if (debug_tools) std.debug.print("[zeepseek tools] result success={} len={d}\n", .{ success, result.len });
-
-            // Notify UI about result
-            self.onToolOutput(call.name, result, success);
-
-            // Accumulate results for re-submission
-            tool_results.appendSlice(self.alloc, "Tool ") catch {};
-            tool_results.appendSlice(self.alloc, call.name) catch {};
-            tool_results.appendSlice(self.alloc, " result:\n") catch {};
-            tool_results.appendSlice(self.alloc, result) catch {};
-            tool_results.appendSlice(self.alloc, "\n\n") catch {};
-        }
-
-        // Re-submit with tool results to continue the conversation
-        if (tool_results.items.len > 0) {
-            if (debug_tools) std.debug.print("[zeepseek tools] re-submitting with tool results\n", .{});
-            const result_text = self.alloc.dupe(u8, tool_results.items) catch return;
-            self.messages.append(self.alloc, .{
-                .role = .tool,
-                .content = result_text,
-                .owns = true,
-            }) catch {};
-
-            // Keep the dispatch context in sync for the follow-up API call
-            if (self.cache_loop) |cl| {
-                const owned = cl.context.arena.allocator().dupe(u8, result_text) catch return;
-                cl.context.addMessage(.{
-                    .role = "tool",
-                    .content = owned,
-                }) catch {};
+            if (self.toolNeedsUser(call.name, call.arguments)) {
+                const name = self.alloc.dupe(u8, call.name) catch continue;
+                const args = self.alloc.dupe(u8, call.arguments) catch {
+                    self.alloc.free(name);
+                    continue;
+                };
+                self.pending_tools.append(self.alloc, .{ .name = name, .args = args }) catch {
+                    self.alloc.free(name);
+                    self.alloc.free(args);
+                };
+            } else {
+                self.recordToolResult(call.name, call.arguments);
             }
-
-            // Start a new stream with the tool results in context
-            self.startStreaming("(tool results)");
         }
+
+        if (self.pending_tools.items.len > 0) {
+            self.promptPendingTool();
+            return;
+        }
+        self.finishToolBatch();
+    }
+
+    fn toolNeedsUser(self: *App, name: []const u8, args: []const u8) bool {
+        const call = tools_mod.ToolCall{ .index = 0, .name = name, .arguments = args };
+        if (self.sandbox != null) return tools_mod.requiresApproval(self.sandbox, call);
+        return std.mem.eql(u8, name, "shell") or
+            std.mem.eql(u8, name, "file_write") or
+            std.mem.eql(u8, name, "file_edit") or
+            std.mem.eql(u8, name, "git_commit");
+    }
+
+    fn recordToolResult(self: *App, name: []const u8, args: []const u8) void {
+        const cwd_ptr = std.c.getenv("PWD") orelse ".";
+        const cwd = std.mem.sliceTo(cwd_ptr, 0);
+        const result = self.executeToolCall(name, args, cwd);
+        const success = result.len > 0 and !std.mem.startsWith(u8, result, "Error:");
+        self.onToolOutput(name, result, success);
+        self.tool_result_buf.appendSlice(self.alloc, "Tool ") catch {};
+        self.tool_result_buf.appendSlice(self.alloc, name) catch {};
+        self.tool_result_buf.appendSlice(self.alloc, " result:\n") catch {};
+        self.tool_result_buf.appendSlice(self.alloc, result) catch {};
+        self.tool_result_buf.appendSlice(self.alloc, "\n\n") catch {};
+    }
+
+    fn promptPendingTool(self: *App) void {
+        if (self.pending_tools.items.len == 0) return;
+        const pending = &self.pending_tools.items[0];
+        const call = tools_mod.ToolCall{ .index = 0, .name = pending.name, .arguments = pending.args };
+        const desc = tools_mod.describeToolCall(self.alloc, call) catch self.alloc.dupe(u8, "Run this tool?") catch return;
+        if (self.tool_prompt_body) |old| self.alloc.free(old);
+        self.tool_prompt_body = if (desc.len > 0) @constCast(desc) else null;
+        self.confirm_action = .tool;
+        self.confirm_modal = zz.components.Modal.confirm("Allow tool?", desc);
+        self.confirm_modal.show();
+    }
+
+    fn approvePendingTool(self: *App) void {
+        if (self.pending_tools.items.len == 0) return;
+        const pending = self.pending_tools.orderedRemove(0);
+        defer {
+            self.alloc.free(pending.name);
+            self.alloc.free(pending.args);
+        }
+        self.recordToolResult(pending.name, pending.args);
+        if (self.pending_tools.items.len > 0) {
+            self.promptPendingTool();
+            return;
+        }
+        self.finishToolBatch();
+    }
+
+    fn denyPendingTools(self: *App) void {
+        while (self.pending_tools.items.len > 0) {
+            const pending = self.pending_tools.orderedRemove(0);
+            defer {
+                self.alloc.free(pending.name);
+                self.alloc.free(pending.args);
+            }
+            const denied = "Error: denied by user";
+            self.onToolOutput(pending.name, denied, false);
+            self.tool_result_buf.appendSlice(self.alloc, "Tool ") catch {};
+            self.tool_result_buf.appendSlice(self.alloc, pending.name) catch {};
+            self.tool_result_buf.appendSlice(self.alloc, " result:\n") catch {};
+            self.tool_result_buf.appendSlice(self.alloc, denied) catch {};
+            self.tool_result_buf.appendSlice(self.alloc, "\n\n") catch {};
+        }
+        self.finishToolBatch();
+    }
+
+    fn finishToolBatch(self: *App) void {
+        if (self.tool_result_buf.items.len == 0) return;
+        const result_text = self.alloc.dupe(u8, self.tool_result_buf.items) catch return;
+        self.tool_result_buf.clearRetainingCapacity();
+        self.messages.append(self.alloc, .{
+            .role = .tool,
+            .content = result_text,
+            .owns = true,
+        }) catch {};
+        if (self.cache_loop) |cl| {
+            const owned = cl.context.arena.allocator().dupe(u8, result_text) catch return;
+            cl.context.addMessage(.{
+                .role = "tool",
+                .content = owned,
+            }) catch {};
+        }
+        self.startStreaming("(tool results)");
     }
 
     fn executeToolCall(self: *App, name: []const u8, args: []const u8, cwd: []const u8) []const u8 {
-        // Use tools/mod.zig unified execution (shell, file, git, web with sandbox)
+        self.snapshotWorkspace(name);
         const call = tools_mod.ToolCall{
             .index = 0,
             .name = name,
             .arguments = args,
         };
-        // Check sandbox approval
-        if (tools_mod.requiresApproval(self.sandbox, call)) {
-            // Auto-allow for now (future: prompt user via TUI overlay)
-        }
         const result = tools_mod.executeTool(self.alloc, self.sandbox, cwd, call) catch {
             return "Error: tool execution failed";
         };
@@ -1940,78 +2156,18 @@ pub const App = struct {
         return result.err_msg orelse "Error: unknown tool error";
     }
 
-    fn execShell(self: *App, args_json: []const u8, cwd: []const u8) []const u8 {
-        // Extract "command" from JSON args
-        const cmd = self.extractJsonString(args_json, "command") orelse return "Error: no command";
-
-        // Execute via popen
-        var cmd_buf: [4096]u8 = undefined;
-        const full_cmd = std.fmt.bufPrint(&cmd_buf, "cd {s} && {s} 2>&1", .{ cwd, cmd }) catch return "Error: cmd too long";
-
-        const result = cc.popen(full_cmd.ptr, "r") orelse return "Error: popen failed";
-        defer _ = cc.pclose(result);
-
-        var output = std.ArrayList(u8).empty;
-        defer output.deinit(self.alloc);
-        var read_buf: [4096]u8 = undefined;
-        while (true) {
-            const n = cc.fread(&read_buf, 1, read_buf.len, result);
-            if (n == 0) break;
-            output.appendSlice(self.alloc, read_buf[0..n]) catch break;
+    fn snapshotWorkspace(self: *App, name: []const u8) void {
+        const destructive = std.mem.eql(u8, name, "shell") or
+            std.mem.eql(u8, name, "file_write") or
+            std.mem.eql(u8, name, "file_edit") or
+            std.mem.eql(u8, name, "git_commit");
+        if (!destructive) return;
+        if (self.side_git == null) {
+            const cwd_ptr = std.c.getenv("PWD") orelse return;
+            const cwd = std.mem.sliceTo(cwd_ptr, 0);
+            self.side_git = side_git_mod.SideGit.init(self.alloc, self.io, cwd) catch return;
         }
-
-        if (output.items.len == 0) return "(no output)";
-        return self.alloc.dupe(u8, output.items) catch "(alloc error)";
-    }
-
-    fn execFileRead(self: *App, args_json: []const u8) []const u8 {
-        const path = self.extractJsonString(args_json, "path") orelse return "Error: no path";
-        const path_z = self.alloc.dupeSentinel(u8, path, 0) catch return "Error: alloc";
-        defer self.alloc.free(path_z);
-
-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return "Error: file not found";
-        defer _ = std.c.close(fd);
-
-        var data = std.ArrayList(u8).empty;
-        defer data.deinit(self.alloc);
-        var read_buf: [4096]u8 = undefined;
-        while (true) {
-            const n = std.c.read(fd, &read_buf, read_buf.len);
-            if (n <= 0) break;
-            data.appendSlice(self.alloc, read_buf[0..@intCast(n)]) catch break;
-        }
-
-        if (data.items.len == 0) return "(empty file)";
-        return self.alloc.dupe(u8, data.items) catch "(alloc error)";
-    }
-
-    fn execFileWrite(self: *App, args_json: []const u8) []const u8 {
-        const path = self.extractJsonString(args_json, "path") orelse return "Error: no path";
-        const content = self.extractJsonString(args_json, "content") orelse return "Error: no content";
-        const path_z = self.alloc.dupeSentinel(u8, path, 0) catch return "Error: alloc";
-        defer self.alloc.free(path_z);
-
-        const flags = std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-        const fd = std.c.open(path_z.ptr, flags, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return "Error: cannot create file";
-        defer _ = std.c.close(fd);
-
-        _ = std.c.write(fd, content.ptr, content.len);
-        return "OK";
-    }
-
-    fn extractJsonString(_: *App, json: []const u8, key: []const u8) ?[]const u8 {
-        // Simple JSON string extractor: finds "key":"value"
-        var search_buf: [256]u8 = undefined;
-        const search = std.fmt.bufPrint(&search_buf, "\"{s}\":\"", .{key}) catch return null;
-        if (std.mem.indexOf(u8, json, search)) |start| {
-            const val_start = start + search.len;
-            if (std.mem.indexOfScalarPos(u8, json, val_start, '"')) |end| {
-                return json[val_start..end];
-            }
-        }
-        return null;
+        if (self.side_git) |*sg| sg.snapshot(name) catch {};
     }
 
     fn onStreamContent(self: *App, text: []const u8) void {
@@ -2037,7 +2193,10 @@ pub const App = struct {
         }
         // Streaming text mutates the tail message; the cached history
         // is unaffected, so we do NOT invalidate the history cache here.
-        if (self.auto_scroll) self.scroll_offset = 0;
+        if (self.auto_scroll) {
+            self.scroll_offset = 0;
+            self.scroll_visual = 0;
+        }
         // Mark the session dirty so the periodic safety-net save in the
         // tick handler will flush mid-stream progress. onStreamDone is
         // the primary checkpoint; this is just insurance against a
@@ -2202,11 +2361,10 @@ pub const App = struct {
         // Write key file
         var path_buf: [512:0]u8 = undefined;
         _ = std.fmt.bufPrintSentinel(&path_buf, "{s}/.zeepseek/apikey", .{home}, 0) catch return;
-        const flags = std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-        const fd = std.c.open(&path_buf, flags, @as(std.c.mode_t, 0o600));
+        const fd = host_io.open(&path_buf, .{ .accmode = .wronly, .creat = true, .trunc = true }, 0o600);
         if (fd < 0) return;
-        defer _ = std.c.close(fd);
-        _ = std.c.write(fd, self.api_key.ptr, self.api_key.len);
+        defer _ = host_io.close(fd);
+        _ = host_io.write(fd, self.api_key.ptr, self.api_key.len);
     }
 
     fn setNotification(self: *App, msg: []const u8) void {
@@ -2262,6 +2420,141 @@ pub const App = struct {
             .status = .complete,
         }) catch {};
         self.invalidateRenderCache();
+    }
+
+    fn streamingSystemPrompt(self: *App) []const u8 {
+        if (self.rsi_full) |full| return full;
+        if (self.cache_loop) |cl| return cl.prefix.system_prompt;
+        return "";
+    }
+
+    fn lastAssistantFailed(self: *const App) bool {
+        var i: usize = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const msg = self.messages.items[i];
+            if (msg.role != .assistant) continue;
+            if (msg.status == .failed) return true;
+            return std.mem.startsWith(u8, msg.content, "Error");
+        }
+        return false;
+    }
+
+    fn ensureJournal(self: *App) ?*journal_mod.Journal {
+        if (self.journal != null) return &self.journal.?;
+        const home_ptr = std.c.getenv("HOME") orelse return null;
+        const home = std.mem.sliceTo(home_ptr, 0);
+        const dir = std.fmt.allocPrint(self.alloc, "{s}/.zeepseek", .{home}) catch return null;
+        defer self.alloc.free(dir);
+        self.journal = journal_mod.Journal.open(self.alloc, dir) catch return null;
+        return &self.journal.?;
+    }
+
+    fn writeJournal(self: *App, kind: journal_mod.Kind, text: []const u8) void {
+        const j = self.ensureJournal() orelse {
+            self.setNotification("Journal unavailable");
+            return;
+        };
+        const id = j.add(kind, text) catch |err| {
+            const msg = std.fmt.allocPrint(self.alloc, "Journal: {s}", .{@errorName(err)}) catch return;
+            defer self.alloc.free(msg);
+            self.setNotification(msg);
+            return;
+        };
+        const label: []const u8 = if (kind == .note) "Note" else "Memory";
+        const msg = std.fmt.allocPrint(self.alloc, "{s} #{d} saved", .{ label, id }) catch return;
+        defer self.alloc.free(msg);
+        self.setNotification(msg);
+    }
+
+    fn listJournal(self: *App, kind: journal_mod.Kind) void {
+        const j = self.ensureJournal() orelse {
+            self.setNotification("Journal unavailable");
+            return;
+        };
+        const entries = j.list(kind) catch {
+            self.setNotification("Journal read failed");
+            return;
+        };
+        defer j.freeList(entries);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(self.alloc);
+        const title: []const u8 = if (kind == .note) "Notes" else "Memory";
+        buf.appendSlice(self.alloc, title) catch return;
+        buf.appendSlice(self.alloc, "\n") catch return;
+        if (entries.len == 0) {
+            buf.appendSlice(self.alloc, "(empty)") catch return;
+        }
+        for (entries) |entry| {
+            const line = std.fmt.allocPrint(self.alloc, "#{d} {s}\n", .{ entry.id, entry.text }) catch continue;
+            defer self.alloc.free(line);
+            buf.appendSlice(self.alloc, line) catch {};
+        }
+        const owned = buf.toOwnedSlice(self.alloc) catch return;
+        self.messages.append(self.alloc, .{ .role = .system, .content = owned, .owns = true }) catch {
+            self.alloc.free(owned);
+            return;
+        };
+        self.invalidateRenderCache();
+    }
+
+    fn runRsi(self: *App) void {
+        if (self.rsi_engine == null) {
+            const seed = rsi_mod.Harness.init(
+                self.alloc,
+                1,
+                "You are Zeep, a helpful coding assistant.",
+                &.{ "shell", "file_read" },
+                &.{rsi_mod.restate_step},
+                1,
+                null,
+            ) catch return;
+            defer seed.deinit(self.alloc);
+            self.rsi_engine = rsi_mod.Engine.init(self.alloc, &seed) catch return;
+        }
+        if (!self.lastAssistantFailed()) {
+            self.setNotification("RSI kept: no failed turn to improve");
+            return;
+        }
+        const goal: []const u8 = "fail previous turn";
+        const outcome = self.rsi_engine.?.step(rsiProbe, goal, null) catch |err| {
+            const msg = std.fmt.allocPrint(self.alloc, "RSI: {s}", .{@errorName(err)}) catch return;
+            defer self.alloc.free(msg);
+            self.setNotification(msg);
+            return;
+        };
+        if (outcome.improved) self.adoptRsiPrompt();
+        const state: []const u8 = if (outcome.improved) "adopted" else "kept";
+        const msg = std.fmt.allocPrint(self.alloc, "RSI v{d} {s} ({d} candidates)", .{
+            outcome.chosen_version, state, outcome.candidate_count,
+        }) catch return;
+        defer self.alloc.free(msg);
+        self.setNotification(msg);
+    }
+
+    fn adoptRsiPrompt(self: *App) void {
+        const eng = &(self.rsi_engine orelse return);
+        const base = if (self.cache_loop) |cl| cl.prefix.system_prompt else "You are Zeep, a helpful coding assistant.";
+        const full = std.mem.concat(self.alloc, u8, &.{ base, "\n", eng.current.system_prompt }) catch return;
+        self.rsi_full = full;
+        if (self.cache_loop) |cl| cl.prefix.system_prompt = full;
+    }
+
+    fn spawnSubAgent(self: *App, goal: []const u8) void {
+        if (self.scheduler == null) self.scheduler = subagent_mod.SubAgentScheduler.init(self.alloc, .{});
+        const owned_goal = self.alloc.dupe(u8, goal) catch return;
+        const owned_id = std.fmt.allocPrint(self.alloc, "task-{d}", .{self.subagents.items.len}) catch return;
+        const id = self.scheduler.?.schedule(owned_id, owned_goal, .general) catch {
+            self.setNotification("Sub-agent limit reached");
+            return;
+        };
+        self.scheduler.?.setRunning(id);
+        self.onSubAgentStart(owned_id, .coder, owned_goal);
+        self.show_subagents = true;
+        self.startSubAgentRun(id, owned_id, owned_goal);
+        const msg = std.fmt.allocPrint(self.alloc, "Sub-agent {s} running", .{owned_id}) catch return;
+        defer self.alloc.free(msg);
+        self.setNotification(msg);
     }
 
     fn executeSlashCommand(self: *App, id: []const u8, args: []const u8) void {
@@ -2391,7 +2684,8 @@ pub const App = struct {
 
             .pick_model => {
                 self.model_picker.clear();
-                const models = models_catalog.listModelsByProvider(self.provider);
+                var model_buf: [models_catalog.model_catalog.len]models_catalog.Model = undefined;
+                const models = models_catalog.listModelsByProvider(self.provider, &model_buf);
                 if (models.len == 0) {
                     self.setNotification("No models available for this provider");
                     return;
@@ -2437,6 +2731,17 @@ pub const App = struct {
                 // the catalog's allocation per the documented contract.
                 self.showSessionsPicker(sp.items);
                 session_catalog.deinitList(self.alloc, @constCast(sp.items));
+            },
+
+            .journal_write => |w| {
+                self.writeJournal(w.kind, w.text);
+                self.alloc.free(w.text);
+            },
+            .journal_list => |kind| self.listJournal(kind),
+            .run_rsi => self.runRsi(),
+            .spawn_subagent => |goal| {
+                self.spawnSubAgent(goal);
+                self.alloc.free(goal);
             },
         }
     }
@@ -2548,11 +2853,7 @@ pub const App = struct {
         // Probe for existence before swapping in the new id, so a
         // missing file doesn't leave the user's current session id
         // pointing at a non-existent path.
-        const probe = std.c.open(
-            &path_buf,
-            .{ .ACCMODE = .RDONLY },
-            @as(std.c.mode_t, 0),
-        );
+        const probe = host_io.open(&path_buf, .{}, 0);
         if (probe < 0) {
             const msg = std.fmt.allocPrint(
                 self.alloc,
@@ -2563,7 +2864,7 @@ pub const App = struct {
             self.setNotification(msg);
             return;
         }
-        _ = std.c.close(probe);
+        _ = host_io.close(probe);
 
         self.alloc.free(self.session_id);
         self.session_id = self.alloc.dupe(u8, id) catch return;
@@ -2632,12 +2933,11 @@ pub const App = struct {
         //   T <thinking_len or 0>
         //   [<exactly thinking_len bytes of thinking>]
         //   D <timestamp>
-        const flags = std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-        const fd = std.c.open(&path_buf, flags, @as(std.c.mode_t, 0o644));
+        const fd = host_io.open(&path_buf, .{ .accmode = .wronly, .creat = true, .trunc = true }, 0o644);
         if (fd < 0) return;
-        defer _ = std.c.close(fd);
+        defer _ = host_io.close(fd);
 
-        _ = std.c.write(fd, "# zeepseek-session-v1\n", 22);
+        _ = host_io.write(fd, "# zeepseek-session-v1\n", 22);
 
         for (self.messages.items) |m| {
             const role_str: []const u8 = switch (m.role) {
@@ -2645,17 +2945,17 @@ pub const App = struct {
             };
             var head_buf: [256]u8 = undefined;
             const head_r = std.fmt.bufPrint(&head_buf, "R {s}\nC {d}\n", .{ role_str, m.content.len }) catch continue;
-            _ = std.c.write(fd, head_r.ptr, head_r.len);
-            _ = std.c.write(fd, m.content.ptr, m.content.len);
+            _ = host_io.write(fd, head_r.ptr, head_r.len);
+            _ = host_io.write(fd, m.content.ptr, m.content.len);
             if (m.thinking) |th| {
                 const think_h = std.fmt.bufPrint(&head_buf, "\nT {d}\n", .{th.len}) catch continue;
-                _ = std.c.write(fd, think_h.ptr, think_h.len);
-                _ = std.c.write(fd, th.ptr, th.len);
+                _ = host_io.write(fd, think_h.ptr, think_h.len);
+                _ = host_io.write(fd, th.ptr, th.len);
             } else {
-                _ = std.c.write(fd, "\nT 0\n", 5);
+                _ = host_io.write(fd, "\nT 0\n", 5);
             }
             const tail = std.fmt.bufPrint(&head_buf, "D {d}\n", .{m.timestamp}) catch continue;
-            _ = std.c.write(fd, tail.ptr, tail.len);
+            _ = host_io.write(fd, tail.ptr, tail.len);
         }
     }
 
@@ -2667,12 +2967,11 @@ pub const App = struct {
         if (home.len == 0) return;
         var path_buf: [512:0]u8 = undefined;
         _ = std.fmt.bufPrintSentinel(&path_buf, "{s}/.zeepseek/last_session.txt", .{home}, 0) catch return;
-        const flags = std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-        const fd = std.c.open(&path_buf, flags, @as(std.c.mode_t, 0o644));
+        const fd = host_io.open(&path_buf, .{ .accmode = .wronly, .creat = true, .trunc = true }, 0o644);
         if (fd < 0) return;
-        defer _ = std.c.close(fd);
-        _ = std.c.write(fd, self.session_id.ptr, self.session_id.len);
-        _ = std.c.write(fd, "\n", 1);
+        defer _ = host_io.close(fd);
+        _ = host_io.write(fd, self.session_id.ptr, self.session_id.len);
+        _ = host_io.write(fd, "\n", 1);
     }
 
     /// Read the last-session pointer. Returns the session_id it points
@@ -2685,11 +2984,11 @@ pub const App = struct {
         if (home.len == 0) return null;
         var path_buf: [512:0]u8 = undefined;
         const pw = std.fmt.bufPrintSentinel(&path_buf, "{s}/.zeepseek/last_session.txt", .{home}, 0) catch return null;
-        const fd = std.c.open(pw.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = host_io.open(pw.ptr, .{}, 0);
         if (fd < 0) return null;
-        defer _ = std.c.close(fd);
+        defer _ = host_io.close(fd);
         var buf: [256]u8 = undefined;
-        const n = std.c.read(fd, &buf, buf.len);
+        const n = host_io.read(fd, &buf, buf.len);
         if (n <= 0) return null;
         const trimmed = std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n");
         if (trimmed.len == 0) return null;
@@ -2708,9 +3007,9 @@ pub const App = struct {
         var path_buf: [512:0]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/.zeepseek/sessions/{s}.zsess", .{ home, sid }, 0) catch return;
         // Probe for existence with a quick open.
-        const probe = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const probe = host_io.open(path.ptr, .{}, 0);
         if (probe < 0) return; // pointer stale; leave the fresh session alone
-        _ = std.c.close(probe);
+        _ = host_io.close(probe);
 
         self.alloc.free(self.session_id);
         self.session_id = self.alloc.dupe(u8, sid) catch return;
@@ -2732,28 +3031,28 @@ pub const App = struct {
         var path_buf: [512:0]u8 = undefined;
         _ = std.fmt.bufPrintSentinel(&path_buf, "{s}/.zeepseek/sessions/{s}.zsess", .{ home, self.session_id }, 0) catch return;
         // Check if file exists
-        const fd = std.c.open(&path_buf, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = host_io.open(&path_buf, .{}, 0);
         if (fd < 0) {
             const msg = std.fmt.allocPrint(self.alloc, "No saved session found at {s}", .{&path_buf}) catch return;
             self.messages.append(self.alloc, .{ .role = .system, .content = msg, .owns = true }) catch {};
             return;
         }
-        _ = std.c.close(fd);
+        _ = host_io.close(fd);
         self.loadSession(std.mem.sliceTo(&path_buf, 0));
     }
 
     fn loadSession(self: *App, path: []const u8) void {
         const path_z = self.alloc.dupeSentinel(u8, path, 0) catch return;
         defer self.alloc.free(path_z);
-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = host_io.open(path_z.ptr, .{}, 0);
         if (fd < 0) return;
-        defer _ = std.c.close(fd);
+        defer _ = host_io.close(fd);
         // Slurp the whole file.
         var data = std.ArrayList(u8).empty;
         defer data.deinit(self.alloc);
         var read_buf: [4096]u8 = undefined;
         while (true) {
-            const n = std.c.read(fd, &read_buf, read_buf.len);
+            const n = host_io.read(fd, &read_buf, read_buf.len);
             if (n <= 0) break;
             data.appendSlice(self.alloc, read_buf[0..@intCast(n)]) catch break;
         }
@@ -2892,12 +3191,14 @@ pub const App = struct {
         const KEEP_EXCHANGES: usize = 6; // last 6 user↔assistant rounds
         const total = self.messages.items.len;
         if (total <= KEEP_EXCHANGES * 2) {
-            // Not enough messages to compact meaningfully
+            const text = std.fmt.allocPrint(self.alloc, "Not enough context to compact (need >{d} messages).", .{KEEP_EXCHANGES * 2}) catch return;
             self.messages.append(self.alloc, .{
                 .role = .system,
-                .content = "Not enough context to compact (need >{d} messages).",
-                .owns = false,
-            }) catch {};
+                .content = text,
+                .owns = true,
+            }) catch {
+                self.alloc.free(text);
+            };
             self.invalidateRenderCache();
             return;
         }
@@ -2969,9 +3270,15 @@ pub const App = struct {
             m.tool_calls.deinit(self.alloc);
         }
 
-        // Replace compacted range with a single system summary message
+        // Replace compacted range with a single system summary message.
+        // The page copy is the prompt for a model rewrite; the UI copy is the
+        // extractive fallback that stays if the request fails.
         const summary_text = summary.items;
-        const duped = self.alloc.dupe(u8, summary_text) catch return;
+        const model_prompt = std.heap.page_allocator.dupe(u8, summary_text) catch null;
+        const duped = self.alloc.dupe(u8, summary_text) catch {
+            if (model_prompt) |p| std.heap.page_allocator.free(p);
+            return;
+        };
         const compacted_msg = ChatMsg{
             .role = .system,
             .content = duped,
@@ -2984,16 +3291,260 @@ pub const App = struct {
             _ = self.messages.orderedRemove(0);
         }
         self.messages.insert(self.alloc, 0, compacted_msg) catch {};
+        self.foldDispatchContext(duped);
+        const asked_model = self.spawnCompactSummary(model_prompt);
 
-        // Notify user
-        const note = std.fmt.allocPrint(self.alloc, "Compacted {d} messages into summary. {d} messages remain.", .{
-            compacted_count, self.messages.items.len,
-        }) catch return;
+        const note = if (asked_model)
+            std.fmt.allocPrint(self.alloc, "Compacted {d} messages. Asking the model for a shorter summary. {d} messages remain.", .{
+                compacted_count, self.messages.items.len,
+            })
+        else
+            std.fmt.allocPrint(self.alloc, "Compacted {d} messages into summary. {d} messages remain.", .{
+                compacted_count, self.messages.items.len,
+            });
+        const note_text = note catch return;
         self.messages.append(self.alloc, .{
             .role = .system,
-            .content = note,
+            .content = note_text,
             .owns = true,
-        }) catch {};
+        }) catch {
+            self.alloc.free(note_text);
+        };
+        self.invalidateRenderCache();
+    }
+
+    fn foldDispatchContext(self: *App, summary_text: []const u8) void {
+        const cl = self.cache_loop orelse return;
+        const CtxMsg = @import("../dispatch/context_manager.zig").Message;
+        const ca = cl.context.arena.allocator();
+        const msgs = cl.context.messages.items;
+        const keep: usize = 12;
+        const start = if (msgs.len > keep) msgs.len - keep else 0;
+        var next: std.ArrayList(CtxMsg) = .empty;
+        const owned = ca.dupe(u8, summary_text) catch return;
+        next.append(ca, .{ .role = "system", .content = owned }) catch return;
+        for (msgs[start..]) |m| next.append(ca, m) catch {};
+        cl.context.messages.deinit(ca);
+        cl.context.messages = next;
+        cl.context.pinned_indices.clearRetainingCapacity();
+    }
+
+    fn spawnCompactSummary(self: *App, prompt: ?[]u8) bool {
+        const text = prompt orelse return false;
+        return self.spawnModelJob(
+            text,
+            "Summarize this conversation so a later turn can continue it. Keep decisions, file paths, errors, and open questions. Stay under 800 words.",
+            &self.compact_busy,
+            &self.compact_ready,
+            &self.compact_reply,
+            false,
+            null,
+        );
+    }
+
+    fn startSubAgentRun(self: *App, sched_id: u32, owned_id: []const u8, goal: []const u8) void {
+        const page = std.heap.page_allocator;
+        const mgr_key = self.provider_mgr.resolveApiKey(self.provider) orelse "";
+        const api_key = if (mgr_key.len > 0) mgr_key else self.api_key;
+        if (api_key.len == 0) {
+            self.onSubAgentUpdate(owned_id, "Recorded. Set an API key to run this task.", .failed);
+            if (self.scheduler) |*s| s.fail(sched_id, "no api key");
+            return;
+        }
+        if (self.sub_busy.load(.acquire)) {
+            self.onSubAgentUpdate(owned_id, "Another sub-agent is still running.", .failed);
+            if (self.scheduler) |*s| s.fail(sched_id, "busy");
+            return;
+        }
+        const prompt = page.dupe(u8, goal) catch {
+            self.onSubAgentUpdate(owned_id, "Could not start the sub-agent.", .failed);
+            if (self.scheduler) |*s| s.fail(sched_id, "alloc");
+            return;
+        };
+        const id_copy = page.dupe(u8, owned_id) catch {
+            page.free(prompt);
+            self.onSubAgentUpdate(owned_id, "Could not start the sub-agent.", .failed);
+            if (self.scheduler) |*s| s.fail(sched_id, "alloc");
+            return;
+        };
+        self.sub_sched_id = sched_id;
+        if (!self.spawnModelJob(
+            prompt,
+            "You are a Zeepseek sub-agent. Complete the task in plain text. Do not request tools.",
+            &self.sub_busy,
+            &self.sub_ready,
+            &self.sub_reply,
+            true,
+            id_copy,
+        )) {
+            self.onSubAgentUpdate(owned_id, "Could not start the sub-agent.", .failed);
+            if (self.scheduler) |*s| s.fail(sched_id, "spawn");
+        }
+    }
+
+    fn spawnModelJob(
+        self: *App,
+        user_prompt: []u8,
+        system_prompt: []const u8,
+        busy: *std.atomic.Value(bool),
+        ready: *std.atomic.Value(bool),
+        slot: *?[]u8,
+        publish_failure: bool,
+        id_copy: ?[]u8,
+    ) bool {
+        const page = std.heap.page_allocator;
+        const mgr_key = self.provider_mgr.resolveApiKey(self.provider) orelse "";
+        const api_key_src = if (mgr_key.len > 0) mgr_key else self.api_key;
+        if (api_key_src.len == 0 or busy.load(.acquire)) {
+            page.free(user_prompt);
+            if (id_copy) |id| page.free(id);
+            return false;
+        }
+        const api_key = page.dupe(u8, api_key_src) catch {
+            page.free(user_prompt);
+            if (id_copy) |id| page.free(id);
+            return false;
+        };
+        const model = page.dupe(u8, self.provider_mgr.resolveModel(self.provider)) catch {
+            page.free(api_key);
+            page.free(user_prompt);
+            if (id_copy) |id| page.free(id);
+            return false;
+        };
+        const endpoint = page.dupe(u8, self.provider_mgr.resolveEndpoint(self.provider)) catch {
+            page.free(api_key);
+            page.free(model);
+            page.free(user_prompt);
+            if (id_copy) |id| page.free(id);
+            return false;
+        };
+        const job = page.create(BgJob) catch {
+            page.free(api_key);
+            page.free(model);
+            page.free(endpoint);
+            page.free(user_prompt);
+            if (id_copy) |id| page.free(id);
+            return false;
+        };
+        job.* = .{
+            .io = self.io,
+            .api_key = api_key,
+            .model = model,
+            .endpoint = endpoint,
+            .user_prompt = user_prompt,
+            .system_prompt = system_prompt,
+            .ready = ready,
+            .slot = slot,
+            .id_slot = &self.sub_reply_id,
+            .busy = busy,
+            .publish_failure = publish_failure,
+            .id_copy = id_copy,
+        };
+        busy.store(true, .release);
+        const thread = std.Thread.spawn(.{}, modelJobThread, .{job}) catch {
+            busy.store(false, .release);
+            page.free(api_key);
+            page.free(model);
+            page.free(endpoint);
+            page.free(user_prompt);
+            if (id_copy) |id| page.free(id);
+            page.destroy(job);
+            return false;
+        };
+        thread.detach();
+        return true;
+    }
+
+    fn pollBackgroundJobs(self: *App) void {
+        if (self.compact_ready.load(.acquire)) {
+            const text = self.compact_reply;
+            self.compact_reply = null;
+            self.compact_ready.store(false, .release);
+            if (text) |body| {
+                self.applyCompactSummary(body);
+                std.heap.page_allocator.free(body);
+            }
+        }
+        if (self.sub_ready.load(.acquire)) {
+            const text = self.sub_reply;
+            const id = self.sub_reply_id;
+            self.sub_reply = null;
+            self.sub_reply_id = null;
+            self.sub_ready.store(false, .release);
+            self.finishSubAgent(id, text);
+        }
+    }
+
+    fn applyCompactSummary(self: *App, model_text: []const u8) void {
+        const trimmed = std.mem.trim(u8, model_text, " \t\r\n");
+        if (trimmed.len == 0) return;
+        const body = std.fmt.allocPrint(self.alloc, "[Compacted: model summary]\n{s}", .{trimmed}) catch return;
+        var replaced = false;
+        for (self.messages.items) |*m| {
+            if (std.mem.startsWith(u8, m.content, "[Compacted:")) {
+                if (m.owns and m.content.len > 0) self.alloc.free(m.content);
+                m.content = body;
+                m.owns = true;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            self.alloc.free(body);
+            return;
+        }
+        if (self.cache_loop) |cl| {
+            const ca = cl.context.arena.allocator();
+            for (cl.context.messages.items) |*m| {
+                if (std.mem.startsWith(u8, m.content, "[Compacted:")) {
+                    m.content = ca.dupe(u8, body) catch break;
+                    break;
+                }
+            }
+        }
+        self.setNotification("Model summary replaced the compacted transcript");
+        self.invalidateRenderCache();
+    }
+
+    fn finishSubAgent(self: *App, id: ?[]u8, text: ?[]u8) void {
+        const page = std.heap.page_allocator;
+        defer if (id) |p| page.free(p);
+        const body = text orelse {
+            if (self.scheduler) |*s| s.fail(self.sub_sched_id, "empty");
+            return;
+        };
+        defer page.free(body);
+        const sid = id orelse return;
+        const failed = std.mem.eql(u8, body, "Sub-agent request failed.");
+        const owned = self.alloc.dupe(u8, body) catch {
+            self.onSubAgentUpdate(sid, "Sub-agent finished, but the reply could not be stored.", .failed);
+            if (self.scheduler) |*s| s.fail(self.sub_sched_id, "alloc");
+            return;
+        };
+        self.onSubAgentUpdate(sid, owned, if (failed) .failed else .complete);
+        if (self.scheduler) |*s| {
+            if (failed) {
+                s.fail(self.sub_sched_id, owned);
+            } else {
+                s.complete(self.sub_sched_id, .{
+                    .summary = owned,
+                    .changes = &.{},
+                    .evidence = &.{},
+                    .risks = &.{},
+                    .blockers = &.{},
+                });
+            }
+        }
+        const notice = std.fmt.allocPrint(self.alloc, "Sub-agent {s}:\n{s}", .{ sid, owned }) catch return;
+        self.messages.append(self.alloc, .{
+            .role = .system,
+            .content = notice,
+            .owns = true,
+            .status = .complete,
+        }) catch {
+            self.alloc.free(notice);
+            return;
+        };
         self.invalidateRenderCache();
     }
 
@@ -3007,40 +3558,72 @@ pub const App = struct {
         const h = ctx.height;
         if (w == 0 or h == 0) return "";
 
-        const header_h: u16 = 3; // top border + title row + bottom border
-        const footer_h: u16 = 5; // input(3) + separator(1) + status(1)
-        const sidebar_w: u16 = 32;
-        const chat_w: u16 = if (w > sidebar_w + 1) @as(u16, @intCast(w - sidebar_w - 1)) else w;
-        const body_h = if (h > header_h + footer_h) h - header_h - footer_h else @as(u16, @intCast(@max(h, 6) - header_h - footer_h));
+        // One blank row and one blank column stay outside the frame.
+        // A Chinese input method draws its preedit under the hardware cursor;
+        // if that cursor sits on the last cell, the terminal scrolls the whole frame up.
+        const draw_w: u16 = if (w > 1) w - 1 else w;
+        const draw_h: u16 = if (h > 4) h - 1 else h;
+        const header_h: u16 = 1;
+        const footer_h: u16 = 1;
+        const body_h: u16 = if (draw_h > header_h + footer_h) draw_h - header_h - footer_h else 0;
+        const left_w: u16 = if (self.fleet_collapsed) 0 else if (w >= 120) 22 else if (w >= 100) 16 else 0;
+        const right_w: u16 = if (w >= 80) 24 else 0;
+        const seps: u16 = (if (left_w > 0) @as(u16, 1) else 0) + (if (right_w > 0) @as(u16, 1) else 0);
+        const center_w: u16 = if (draw_w > left_w + right_w + seps) draw_w - left_w - right_w - seps else draw_w;
+        const input_rows: u16 = if (self.text_area.lines.items.len <= 1) 1 else 2;
+        const composer_h: u16 = if (body_h >= input_rows + 2) input_rows + 2 else @min(body_h, 1);
+        const whale_h: u16 = if (body_h >= composer_h + 6 and center_w >= 24) 3 else 0;
+        const chat_h: u16 = if (body_h > composer_h + whale_h) body_h - composer_h - whale_h else 0;
 
-        // Build header — title bar with model info
         var header_buf = std.ArrayList(u8).empty;
-        self.renderClaudeHeader(&header_buf, a, w);
+        self.renderClaudeHeader(&header_buf, a, draw_w);
         const header_text = header_buf.toOwnedSlice(a) catch return "";
 
-        // Build footer — input + separator + status (each renderer adds its own newline)
         var footer_buf = std.ArrayList(u8).empty;
-        @constCast(self).renderClaudeInput(&footer_buf, a, w);
-        self.renderClaudeSeparator(&footer_buf, a, w);
-        self.renderClaudeStatus(&footer_buf, a, w);
+        self.renderClaudeStatus(&footer_buf, a, draw_w);
         const footer_text = footer_buf.toOwnedSlice(a) catch "";
 
-        // Build body: chat (left) + sidebar (right) using join.horizontal
         const pa = ctx.persistent_allocator;
-        const parts = self.buildChatText(a, pa, chat_w);
+        const parts = self.buildChatText(a, pa, center_w);
         defer a.free(parts.tail);
         const sources = [_][]const u8{ parts.history, parts.tail };
-        const chat_clipped = clipFromBottom(a, &sources, body_h, self.scroll_offset) catch parts.tail;
-        const sidebar_text = self.renderClaudeSidebar(a, sidebar_w, body_h);
-        defer a.free(sidebar_text);
-        const sep_text = self.buildVerticalSeparator(a, body_h);
-        defer a.free(sep_text);
-        const chat_padded = enforceWidth(a, chat_clipped, chat_w) catch chat_clipped;
-        defer if (chat_padded.ptr != chat_clipped.ptr) a.free(chat_padded);
-        const sidebar_padded = enforceWidth(a, sidebar_text, sidebar_w) catch sidebar_text;
-        defer if (sidebar_padded.ptr != sidebar_text.ptr) a.free(sidebar_padded);
-        const body_parts = [_][]const u8{ chat_padded, sep_text, sidebar_padded };
-        const body_text = join.horizontal(a, .top, &body_parts) catch chat_padded;
+        var chat_clipped = clipFromBottom(a, &sources, chat_h, self.scroll_visual) catch parts.tail;
+        if (self.messages.items.len == 0 and self.scroll_visual == 0 and chat_h > 0) {
+            const centered = centerShortBlock(a, chat_clipped, chat_h) catch chat_clipped;
+            if (centered.ptr != chat_clipped.ptr) a.free(chat_clipped);
+            chat_clipped = centered;
+        }
+        const chat_padded = enforceWidth(a, chat_clipped, center_w) catch chat_clipped;
+
+        var center_buf = std.ArrayList(u8).empty;
+        if (chat_h > 0) center_buf.appendSlice(a, chat_padded) catch {};
+        if (whale_h > 0) {
+            if (center_buf.items.len > 0) center_buf.append(a, '\n') catch {};
+            self.renderWhale(&center_buf, a, center_w);
+        }
+        if (composer_h > 0) {
+            if (center_buf.items.len > 0) center_buf.append(a, '\n') catch {};
+            @constCast(self).renderComposer(&center_buf, a, center_w, if (composer_h >= 3) input_rows else 0);
+        }
+        const center_raw = center_buf.toOwnedSlice(a) catch chat_padded;
+        const center_text = fitFrame(a, center_raw, center_w, body_h) catch center_raw;
+
+        var columns = std.ArrayList([]const u8).empty;
+        defer columns.deinit(a);
+        if (left_w > 0) {
+            const fleet = self.renderFleet(a, left_w, body_h);
+            const fleet_pad = fitFrame(a, fleet, left_w, body_h) catch fleet;
+            columns.append(a, fleet_pad) catch {};
+            columns.append(a, self.columnRule(a, body_h)) catch {};
+        }
+        columns.append(a, center_text) catch {};
+        if (right_w > 0) {
+            columns.append(a, self.columnRule(a, body_h)) catch {};
+            const stats = self.renderStats(a, right_w, body_h);
+            const stats_pad = fitFrame(a, stats, right_w, body_h) catch stats;
+            columns.append(a, stats_pad) catch {};
+        }
+        const body_text = join.horizontal(a, .top, columns.items) catch center_text;
 
         // Compose: header | body | footer
         var all_parts = std.ArrayList([]const u8).empty;
@@ -3053,7 +3636,7 @@ pub const App = struct {
         var result = join.vertical(a, .left, all_parts.items) catch body_text;
 
         // Render palette via ZigZag component (ANSI-aware overlay)
-        if (self.palette.isOpen()) {
+        if (self.palette_open) {
             const palette_view = self.palette.view(a) catch "";
             defer if (palette_view.len > 0) a.free(palette_view);
             if (palette_view.len > 0) {
@@ -3334,239 +3917,321 @@ pub const App = struct {
     // ── Claude-style header: border box with title + model info ──
 
     fn renderClaudeHeader(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
-        const streaming = self.streaming_idx != null;
-        const cell_w = if (w >= 2) w - 2 else 0;
-
-        // Top border
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, Pal.fg_dim) catch {};
-        out.appendSlice(a, "┌") catch {};
-        var c: u16 = 1;
-        while (c < w - 1) : (c += 1) { out.appendSlice(a, "─") catch {}; }
-        out.appendSlice(a, "┐") catch {};
-        out.appendSlice(a, R) catch {};
-        out.appendSlice(a, "\n") catch {};
-
-        // Title row: left="zeepseek", center=model, right=status
-        // Pre-compute the right segment so we know its visual width.
-        const ctx_pct: f64 = if (self.ctx_max > 0) @as(f64, @floatFromInt(self.tokens_used)) / @as(f64, @floatFromInt(self.ctx_max)) * 100.0 else 0.0;
-        var right_buf = std.ArrayList(u8).empty;
-        right_buf.appendSlice(a, " ") catch {};
-        right_buf.appendSlice(a, Pal.fg_dim) catch {};
-        right_buf.appendSlice(a, "turn ") catch {};
-        right_buf.appendSlice(a, R) catch {};
-        right_buf.appendSlice(a, Pal.yellow) catch {};
-        appendIntFn(&right_buf, a, self.turn);
-        right_buf.appendSlice(a, R) catch {};
-        right_buf.appendSlice(a, D) catch {};
-        right_buf.appendSlice(a, " ctx ") catch {};
-        right_buf.appendSlice(a, R) catch {};
-        right_buf.appendSlice(a, if (ctx_pct > 70) Pal.red else Pal.green) catch {};
-        appendFmtFn(&right_buf, a, "{d:.0}%", .{ctx_pct});
-        right_buf.appendSlice(a, R) catch {};
-        right_buf.appendSlice(a, D) catch {};
-        right_buf.appendSlice(a, " cache ") catch {};
-        right_buf.appendSlice(a, R) catch {};
-        right_buf.appendSlice(a, Pal.cyan) catch {};
-        appendFmtFn(&right_buf, a, "{d:.0}%", .{self.cache_hit_rate * 100.0});
-        right_buf.appendSlice(a, R) catch {};
-        if (streaming) {
-            right_buf.appendSlice(a, " ") catch {};
-            right_buf.appendSlice(a, B) catch {};
-            right_buf.appendSlice(a, Pal.yellow) catch {};
-            right_buf.appendSlice(a, "◐") catch {};
-            right_buf.appendSlice(a, R) catch {};
-        }
-        const right_text = right_buf.toOwnedSlice(a) catch "";
-        const right_len = zz.layout.measure.width(right_text);
-
-        const left_text = " zeepseek ";
-        const left_len: u16 = 10;
-        const model_len: u16 = @min(@as(u16, @intCast(self.model.len)), if (cell_w > left_len + right_len) cell_w - left_len - right_len else 0);
-
-        // Distribute remaining space: center the model between left and right.
-        const total_fixed = left_len + model_len + @as(u16, @intCast(right_len));
-        const remaining = if (cell_w > total_fixed) cell_w - total_fixed else 0;
-        const left_pad = remaining / 2;
-        const right_pad = remaining - left_pad;
-
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "│") catch {};
-        out.appendSlice(a, R) catch {};
-
-        // Left: zeepseek
+        _ = self;
+        var clock_buf: [5]u8 = undefined;
+        const clock = localClock(&clock_buf);
+        const left = " zeepseek";
+        const left_w: u16 = 9;
+        const clock_w: u16 = @intCast(zz.layout.measure.width(clock));
         out.appendSlice(a, B) catch {};
-        out.appendSlice(a, Pal.yellow) catch {};
-        out.appendSlice(a, left_text) catch {};
+        out.appendSlice(a, Pal.cyan) catch {};
+        if (w >= left_w) out.appendSlice(a, left) catch {};
         out.appendSlice(a, R) catch {};
-
-        // Center: model name
-        out.appendSlice(a, D) catch {};
-        var pad: u16 = 0;
-        while (pad < left_pad) : (pad += 1) { out.appendSlice(a, " ") catch {}; }
-        out.appendSlice(a, Pal.fg) catch {};
-        if (model_len < self.model.len) {
-            out.appendSlice(a, self.model[0..model_len]) catch {};
-            out.appendSlice(a, "…") catch {};
-        } else {
-            out.appendSlice(a, self.model) catch {};
+        if (w > left_w + clock_w) {
+            var gap = w - left_w - clock_w;
+            while (gap > 0) : (gap -= 1) out.append(a, ' ') catch {};
+            out.appendSlice(a, Pal.fg_dim) catch {};
+            out.appendSlice(a, clock) catch {};
+            out.appendSlice(a, R) catch {};
         }
-        out.appendSlice(a, R) catch {};
-        pad = 0;
-        while (pad < right_pad) : (pad += 1) { out.appendSlice(a, " ") catch {}; }
-
-        // Right: turn + ctx + cache
-        out.appendSlice(a, right_text) catch {};
-
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "│") catch {};
-        out.appendSlice(a, R) catch {};
-        out.appendSlice(a, "\n") catch {};
-
-        // Bottom border
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, Pal.fg_dim) catch {};
-        out.appendSlice(a, "└") catch {};
-        c = 1;
-        while (c < w - 1) : (c += 1) { out.appendSlice(a, "─") catch {}; }
-        out.appendSlice(a, "┘") catch {};
-        out.appendSlice(a, R) catch {};
     }
 
-    // ── Claude-style input line ──
-
-    fn renderClaudeInput(self: *App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
-        if (self.pending_action == .await_api_key) {
-            // API-key prompt stays single-line (it's a single secret).
-            self.text_input.setEchoMode(.password);
-            self.text_input.setPrompt("🔑 ");
-            self.text_input.setPlaceholder("Enter API key...");
-            self.text_input.setWidth(if (w > 5) w - 5 else 1);
-            out.appendSlice(a, D) catch {};
-            out.appendSlice(a, "│ ") catch {};
-            out.appendSlice(a, R) catch {};
-            const input_view = self.text_input.view(a) catch "Error";
-            defer if (input_view.ptr != "Error".ptr) a.free(input_view);
-            const max_input = if (w > 5) w - 5 else 0;
-            const input_vis = displayWidth(input_view);
-            const display_input = if (input_vis > max_input)
-                (ansiClip(a, input_view, max_input) catch input_view)
-            else
-                input_view;
-            defer if (display_input.ptr != input_view.ptr) a.free(display_input);
-            out.appendSlice(a, display_input) catch {};
-            const display_vis = zz.layout.measure.width(display_input);
-            const pad_target = if (w > 3) w - 3 else 0;
-            var p = display_vis;
-            while (p < pad_target) : (p += 1) out.append(a, ' ') catch {};
-            out.appendSlice(a, D) catch {};
-            out.appendSlice(a, "│") catch {};
-            out.appendSlice(a, R) catch {};
-            out.append(a, '\n') catch {};
+    fn renderComposer(self: *App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16, rows: u16) void {
+        if (w < 4) {
+            out.appendSlice(a, " ›") catch {};
             return;
         }
-
-        // Main chat input — multi-line TextArea. We render a 3-line
-        // bordered box; the user gets plain Enter to send, Shift/Ctrl/Alt
-        // +Enter to insert a newline, and full Up/Down/Left/Right
-        // navigation within the buffer.
-        const inner_w = if (w > 5) w - 5 else 1;
-        self.text_area.setSize(inner_w, 3);
-
-        // Top border.
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "┌") catch {};
-        for (0..inner_w) |_| out.appendSlice(a, "─") catch {};
-        out.appendSlice(a, "┐") catch {};
-        out.appendSlice(a, R) catch {};
+        const border = if (self.palette_open) Pal.fg_dim else Pal.cyan;
+        const box_w: u16 = if (w > 6) w - 2 else w;
+        if (rows == 0) {
+            if (box_w < w) out.append(a, ' ') catch {};
+            self.appendComposerLine(out, a, box_w, border, "› ", "");
+            return;
+        }
+        if (box_w < w) out.append(a, ' ') catch {};
+        self.appendRoundRule(out, a, box_w, border, "╭", "╮");
         out.append(a, '\n') catch {};
 
-        // Render the text area. Split on '\n' so each visual row is
-        // enclosed by the left/right borders.
-        const ta_view = self.text_area.view(a) catch "";
-        if (ta_view.len > 0) {
-            var it = std.mem.splitScalar(u8, ta_view, '\n');
-            var idx: usize = 0;
-            while (it.next()) |line| : (idx += 1) {
-                out.appendSlice(a, D) catch {};
-                out.appendSlice(a, "│ ") catch {};
-                out.appendSlice(a, R) catch {};
-                out.appendSlice(a, line) catch {};
-                out.appendSlice(a, D) catch {};
-                out.appendSlice(a, "│") catch {};
-                out.appendSlice(a, R) catch {};
-                if (idx == 0) {
-                    out.append(a, '\n') catch {};
-                }
+        const inner: u16 = if (box_w > 6) box_w - 6 else 1;
+        const shown: u16 = rows;
+        if (self.pending_action == .await_api_key) {
+            self.text_input.setEchoMode(.password);
+            self.text_input.setPrompt("");
+            self.text_input.setPlaceholder("Enter API key...");
+            self.text_input.setWidth(inner);
+            const input_view = self.text_input.view(a) catch "";
+            defer if (input_view.len > 0) a.free(input_view);
+            const clipped = if (displayWidth(input_view) > inner)
+                (ansiClip(a, input_view, inner) catch input_view)
+            else
+                input_view;
+            defer if (clipped.ptr != input_view.ptr) a.free(clipped);
+            if (box_w < w) out.append(a, ' ') catch {};
+            self.appendComposerLine(out, a, box_w, border, "› ", clipped);
+            out.append(a, '\n') catch {};
+            var extra: u16 = 1;
+            while (extra < shown) : (extra += 1) {
+                if (box_w < w) out.append(a, ' ') catch {};
+                self.appendComposerLine(out, a, box_w, border, "  ", "");
+                out.append(a, '\n') catch {};
             }
-            if (ta_view.len > 0 and ta_view[ta_view.len - 1] == '\n') {
-                // trailing newline; close the last row.
-            } else {
+        } else {
+            if (self.text_area.width != inner or self.text_area.height != shown) {
+                self.text_area.setSize(inner, shown);
+            }
+            const ta_view = self.text_area.view(a) catch "";
+            defer if (ta_view.len > 0) a.free(ta_view);
+            var drawn: u16 = 0;
+            var it = std.mem.splitScalar(u8, ta_view, '\n');
+            while (it.next()) |line| {
+                if (drawn >= shown) break;
+                if (box_w < w) out.append(a, ' ') catch {};
+                self.appendComposerLine(out, a, box_w, border, if (drawn == 0) "› " else "  ", line);
+                out.append(a, '\n') catch {};
+                drawn += 1;
+            }
+            while (drawn < shown) : (drawn += 1) {
+                if (box_w < w) out.append(a, ' ') catch {};
+                self.appendComposerLine(out, a, box_w, border, if (drawn == 0) "› " else "  ", "");
                 out.append(a, '\n') catch {};
             }
         }
-        defer if (ta_view.len > 0) a.free(ta_view);
+        if (box_w < w) out.append(a, ' ') catch {};
+        self.appendRoundRule(out, a, box_w, border, "╰", "╯");
+    }
 
-        // Bottom border.
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "└") catch {};
-        for (0..inner_w) |_| out.appendSlice(a, "─") catch {};
-        out.appendSlice(a, "┘") catch {};
+    fn appendRoundRule(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16, border: []const u8, left: []const u8, right: []const u8) void {
+        _ = self;
+        out.appendSlice(a, border) catch {};
+        out.appendSlice(a, left) catch {};
+        var c: u16 = 0;
+        const span = if (w > 2) w - 2 else 0;
+        while (c < span) : (c += 1) out.appendSlice(a, "─") catch {};
+        out.appendSlice(a, right) catch {};
         out.appendSlice(a, R) catch {};
     }
 
-    // ── Vertical separator between chat and sidebar ──
-
-    fn buildVerticalSeparator(self: *const App, a: std.mem.Allocator, h: u16) []const u8 {
+    fn appendComposerLine(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16, border: []const u8, prompt: []const u8, body: []const u8) void {
         _ = self;
+        out.appendSlice(a, border) catch {};
+        out.appendSlice(a, "│") catch {};
+        out.appendSlice(a, R) catch {};
+        out.append(a, ' ') catch {};
+        out.appendSlice(a, Pal.cyan) catch {};
+        out.appendSlice(a, prompt) catch {};
+        out.appendSlice(a, R) catch {};
+        out.appendSlice(a, body) catch {};
+        const used: u16 = 2 + @as(u16, @intCast(zz.layout.measure.width(prompt) + zz.layout.measure.width(body)));
+        var pad: u16 = if (w > used + 2) w - used - 2 else 0;
+        while (pad > 0) : (pad -= 1) out.append(a, ' ') catch {};
+        out.append(a, ' ') catch {};
+        out.appendSlice(a, border) catch {};
+        out.appendSlice(a, "│") catch {};
+        out.appendSlice(a, R) catch {};
+    }
+
+    fn renderWhale(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
+        _ = self;
+        const art = [_][]const u8{
+            "      ⣀⣤⣶⣶⣶⣤⣀",
+            "   ⣴⣿⣿      ⣿⣿⣦",
+            "     ⠙⠛⠻⠿⠿⠟⠛⠋",
+        };
+        const inset: u16 = if (w > 4) 1 else 0;
+        const inner: u16 = if (w > inset * 2) w - inset * 2 else w;
+        for (art, 0..) |line, idx| {
+            const raw = if (zz.layout.measure.width(line) > inner)
+                (zz.layout.measure.truncate(a, line, inner) catch line)
+            else
+                line;
+            defer if (raw.ptr != line.ptr) a.free(raw);
+            const lw: u16 = @intCast(zz.layout.measure.width(raw));
+            const pad: u16 = inset + (if (inner > lw) (inner - lw) / 2 else 0);
+            var p: u16 = 0;
+            while (p < pad) : (p += 1) out.append(a, ' ') catch {};
+            out.appendSlice(a, Pal.cyan) catch {};
+            out.appendSlice(a, raw) catch {};
+            out.appendSlice(a, R) catch {};
+            if (idx + 1 < art.len) out.append(a, '\n') catch {};
+        }
+    }
+
+    fn renderFleet(self: *const App, a: std.mem.Allocator, w: u16, h: u16) []const u8 {
+        _ = w;
+        if (h == 0) return "";
+        var rows = std.ArrayList([]const u8).empty;
+        defer rows.deinit(a);
+        const room: usize = if (h > 1) h - 1 else h;
+        self.appendRail(a, &rows, room, self.railTitle(a, "FLEET"));
+        if (self.subagents.items.len == 0) {
+            const idle = std.fmt.allocPrint(a, " {s}空闲{s}", .{ Pal.fg_dim, R }) catch "";
+            self.appendRail(a, &rows, room, idle);
+        }
+        for (self.subagents.items) |sa| {
+            if (rows.items.len >= room) break;
+            const mark: []const u8 = switch (sa.status) {
+                .pending => "○",
+                .streaming => "◐",
+                .complete => "✓",
+                .failed => "✗",
+                .truncated => "~",
+            };
+            const mark_color: []const u8 = switch (sa.status) {
+                .pending => Pal.fg_dim,
+                .streaming => Pal.yellow,
+                .complete => Pal.green,
+                .failed => Pal.red,
+                .truncated => Pal.orange,
+            };
+            const line = std.fmt.allocPrint(a, " {s}{s}{s} {s}", .{ mark_color, mark, R, @tagName(sa.role) }) catch continue;
+            rows.append(a, line) catch {};
+        }
+        if (rows.items.len + 2 <= room) {
+            rows.append(a, "") catch {};
+            rows.append(a, self.railTitle(a, "WORK")) catch {};
+            const sid = self.session_id;
+            const line = std.fmt.allocPrint(a, " {s}", .{sid}) catch "";
+            rows.append(a, line) catch {};
+        }
+        while (rows.items.len < room) rows.append(a, "") catch break;
+        if (h > 1) rows.append(a, " «") catch {};
+        return join.vertical(a, .left, rows.items) catch "";
+    }
+
+    fn renderStats(self: *const App, a: std.mem.Allocator, w: u16, h: u16) []const u8 {
+        _ = w;
+        if (h == 0) return "";
+        var rows = std.ArrayList([]const u8).empty;
+        defer rows.deinit(a);
+        const pct: u16 = if (self.ctx_max > 0)
+            @intCast(@min(@as(u64, 100), self.tokens_used * 100 / self.ctx_max))
+        else
+            0;
+        const ver: u32 = if (self.rsi_engine) |eng| eng.current.version else 0;
+        const kind = rsi_mod.taskKind(self.lastUserText());
+        self.appendRail(a, &rows, h, self.railTitle(a, "MODEL"));
+        const model_line = std.fmt.allocPrint(a, " {s}", .{self.model}) catch "";
+        self.appendRail(a, &rows, h, model_line);
+        self.appendRail(a, &rows, h, "");
+        self.appendRail(a, &rows, h, self.railTitle(a, "TOKENS"));
+        const used = std.fmt.allocPrint(a, " used {d}", .{self.tokens_used}) catch "";
+        self.appendRail(a, &rows, h, used);
+        const turn_line = std.fmt.allocPrint(a, " turn {d}", .{self.turn}) catch "";
+        self.appendRail(a, &rows, h, turn_line);
+        const ctx_line = std.fmt.allocPrint(a, " ctx {s} {d}%", .{ ctxBlocks(pct), pct }) catch "";
+        self.appendRail(a, &rows, h, ctx_line);
+        const cache_pct: u16 = @intFromFloat(@min(100.0, @max(0.0, self.cache_hit_rate * 100.0)));
+        const cache_line = std.fmt.allocPrint(a, " cache {d}%", .{cache_pct}) catch "";
+        self.appendRail(a, &rows, h, cache_line);
+        self.appendRail(a, &rows, h, "");
+        self.appendRail(a, &rows, h, self.railTitle(a, "RSI"));
+        const kind_line = std.fmt.allocPrint(a, " kind {s}", .{kind}) catch "";
+        self.appendRail(a, &rows, h, kind_line);
+        const ver_line = std.fmt.allocPrint(a, " ver {d}", .{ver}) catch "";
+        self.appendRail(a, &rows, h, ver_line);
+        const step_line = std.fmt.allocPrint(a, " step {s}", .{self.rsiStepLabel()}) catch "";
+        self.appendRail(a, &rows, h, step_line);
+        self.appendRail(a, &rows, h, " fuse hold");
+        while (rows.items.len < h) rows.append(a, "") catch break;
+        return join.vertical(a, .left, rows.items) catch "";
+    }
+
+    fn railTitle(self: *const App, a: std.mem.Allocator, name: []const u8) []const u8 {
+        _ = self;
+        return std.fmt.allocPrint(a, " {s}{s}{s}{s}", .{ B, Pal.cyan, name, R }) catch name;
+    }
+
+    fn appendRail(self: *const App, a: std.mem.Allocator, rows: *std.ArrayList([]const u8), limit: usize, line: []const u8) void {
+        _ = self;
+        if (rows.items.len >= limit) return;
+        rows.append(a, line) catch {};
+    }
+
+    fn columnRule(self: *const App, a: std.mem.Allocator, h: u16) []const u8 {
+        _ = self;
+        if (h == 0) return "";
         var buf = std.ArrayList(u8).empty;
         var row: u16 = 0;
         while (row < h) : (row += 1) {
-            buf.appendSlice(a, D) catch {};
+            if (row > 0) buf.append(a, '\n') catch {};
             buf.appendSlice(a, Pal.fg_dim) catch {};
             buf.appendSlice(a, "│") catch {};
             buf.appendSlice(a, R) catch {};
-            if (row + 1 < h) buf.appendSlice(a, "\n") catch {};
         }
         return buf.toOwnedSlice(a) catch "";
     }
 
-    // ── Separator line ──
-
-    fn renderClaudeSeparator(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
-        _ = self;
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "│") catch {};
+    fn renderClaudeStatus(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
+        var left = std.ArrayList(u8).empty;
+        defer left.deinit(a);
+        const streaming = self.streaming_idx != null;
+        const mark = if (streaming) self.spinnerGlyph() else "●";
+        const mark_color = if (self.pending_action == .await_api_key) Pal.pink else if (streaming) Pal.yellow else Pal.green;
+        left.append(a, ' ') catch {};
+        left.appendSlice(a, mark_color) catch {};
+        left.appendSlice(a, mark) catch {};
+        left.appendSlice(a, R) catch {};
+        left.appendSlice(a, Pal.fg_dim) catch {};
+        left.appendSlice(a, " 费用 ") catch {};
+        appendIntFn(&left, a, self.tokens_used);
+        left.appendSlice(a, " tok · ") catch {};
+        left.appendSlice(a, self.phaseLabel()) catch {};
+        const right = "↑↓ 历史   / 命令   ctrl+c";
+        const left_w: u16 = @intCast(zz.layout.measure.width(left.items));
+        const right_w: u16 = @intCast(zz.layout.measure.width(right));
+        out.appendSlice(a, Pal.fg_dim) catch {};
+        out.appendSlice(a, left.items) catch {};
         out.appendSlice(a, R) catch {};
-        var c: u16 = 2;
-        while (c < w) : (c += 1) { out.appendSlice(a, "─") catch {}; }
-        out.appendSlice(a, "│") catch {};
-        out.appendSlice(a, "\n") catch {};
+        if (w > left_w + right_w) {
+            var gap = w - left_w - right_w;
+            while (gap > 0) : (gap -= 1) out.append(a, ' ') catch {};
+            out.appendSlice(a, Pal.fg_dim) catch {};
+            out.appendSlice(a, right) catch {};
+            out.appendSlice(a, R) catch {};
+        }
     }
 
-    // ── Claude-style status bar ──
+    fn spinnerGlyph(self: *const App) []const u8 {
+        const frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+        comptime {
+            if (frames.len != 30) @compileError("spinner is 10 braille glyphs");
+        }
+        const i: usize = (@as(usize, self.anim_tick) / 2) % 10;
+        const start = i * 3;
+        return frames[start .. start + 3];
+    }
 
-    fn renderClaudeStatus(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
-        _ = self;
-        const hint_full = "Ctrl+P palette  Ctrl+F search  Ctrl+S subagents  Ctrl+N thinking  Ctrl+C quit";
-        const cell_w = if (w >= 2) w - 2 else 0;
-        const content_w = if (cell_w > 1) cell_w - 1 else 0; // leading space
+    fn phaseLabel(self: *const App) []const u8 {
+        if (self.pending_action == .await_api_key) return "等待密钥";
+        if (self.streaming_idx != null) return "生成中";
+        return "空闲";
+    }
 
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "│") catch {};
-        out.appendSlice(a, R) catch {};
-        out.appendSlice(a, " ") catch {};
-        out.appendSlice(a, Pal.fg_dim) catch {};
+    fn rsiStepLabel(self: *const App) []const u8 {
+        if (self.streaming_idx != null) return "live";
+        if (self.rsi_engine != null) return "ready";
+        return "idle";
+    }
 
-        // Truncate hint if the terminal is too narrow
-        const hint = if (hint_full.len > content_w) hint_full[0..content_w] else hint_full;
-        out.appendSlice(a, hint) catch {};
+    fn lastUserText(self: *const App) []const u8 {
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const msg = self.messages.items[i];
+            if (msg.role == .user and msg.content.len > 0) return msg.content;
+        }
+        return "";
+    }
 
-        var used: u16 = @as(u16, @intCast(1 + hint.len));
-        while (used < cell_w) : (used += 1) { out.appendSlice(a, " ") catch {}; }
-        out.appendSlice(a, D) catch {};
-        out.appendSlice(a, "│") catch {};
-        out.appendSlice(a, R) catch {};
+    fn ctxBlocks(pct: u16) []const u8 {
+        return switch (@min(pct / 20, 5)) {
+            0 => "▱▱▱▱▱",
+            1 => "▰▱▱▱▱",
+            2 => "▰▰▱▱▱",
+            3 => "▰▰▰▱▱",
+            4 => "▰▰▰▰▱",
+            else => "▰▰▰▰▰",
+        };
     }
 
     // ── Claude-style chat rendering with markdown ──
@@ -3599,17 +4264,16 @@ pub const App = struct {
             self.cached_history_width != w or
             self.cached_history_generation != self.history_generation;
 
-        var owned_history: ?[]u8 = null;
         const history_text: []const u8 = if (need_history) blk: {
             var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(a);
             self.renderClaudeChatRange(a, &buf, w, 0, split_idx);
-            const persistent = pa.dupe(u8, buf.items) catch break :blk buf.items;
+            const persistent = pa.dupe(u8, buf.items) catch break :blk "";
             if (self.cached_history_text) |old| pa.free(old);
             const mutable = @constCast(self);
             mutable.cached_history_text = persistent;
             mutable.cached_history_width = w;
             mutable.cached_history_generation = self.history_generation;
-            owned_history = buf.items;
             break :blk persistent;
         } else self.cached_history_text.?;
 
@@ -3622,8 +4286,6 @@ pub const App = struct {
         } else {
             self.renderClaudeChatRange(a, &tail_buf, w, split_idx, self.messages.items.len);
         }
-        if (owned_history) |h| a.free(h);
-
         return .{
             .history = history_text,
             .tail = tail_buf.toOwnedSlice(a) catch "",
@@ -3646,27 +4308,22 @@ pub const App = struct {
 
             // Role label
             const role_color: []const u8 = switch (m.role) {
-                .user => Pal.blue, .assistant => Pal.green, .system => Pal.mauve, .tool => Pal.yellow,
+                .user => Pal.user_ink, .assistant => Pal.green, .system => Pal.mauve, .tool => Pal.yellow,
             };
-            const role_label: []const u8 = switch (m.role) {
-                .user => "You", .assistant => "Zeep", .system => "System", .tool => "Tool",
+            const role_mark: []const u8 = switch (m.role) {
+                .user => "▎", .assistant => "◆", .system => "·", .tool => "▸",
             };
-            const status_icon: []const u8 = if (is_streaming) " ◐" else "";
-
-            out.appendSlice(a, D) catch {};
-            out.appendSlice(a, "│") catch {};
-            out.appendSlice(a, R) catch {};
-            out.appendSlice(a, " ") catch {};
-            out.appendSlice(a, B) catch {};
+            out.appendSlice(a, "  ") catch {};
             out.appendSlice(a, role_color) catch {};
-            out.appendSlice(a, role_label) catch {};
+            out.appendSlice(a, role_mark) catch {};
             out.appendSlice(a, R) catch {};
-            if (status_icon.len > 0) {
-                out.appendSlice(a, D) catch {};
-                out.appendSlice(a, status_icon) catch {};
+            if (is_streaming) {
+                out.appendSlice(a, " ") catch {};
+                out.appendSlice(a, Pal.yellow) catch {};
+                out.appendSlice(a, self.spinnerGlyph()) catch {};
                 out.appendSlice(a, R) catch {};
             }
-            out.appendSlice(a, "  ") catch {};
+            out.appendSlice(a, "\n  ") catch {};
 
             // Content — during streaming, render as plain text so the typing
             // effect doesn't pay for markdown (highlightCode, wrapAnsiLine,
@@ -3676,15 +4333,22 @@ pub const App = struct {
             // with is_streaming == false).
             if (m.content.len > 0) {
                 const use_markdown = (m.role == .assistant) and !is_streaming;
+                const content_w: u16 = if (w > 6) w - 6 else w;
                 if (use_markdown) {
-                    self.renderClaudeMarkdownContent(out, a, m.content, w - 10);
+                    self.renderClaudeMarkdownContent(out, a, m.content, content_w);
                 } else {
-                    self.renderClaudePlainContent(out, a, m.content, w - 10);
+                    const ink: []const u8 = if (m.role == .user) Pal.user_ink else Pal.fg;
+                    self.renderClaudePlainContent(out, a, m.content, content_w, ink);
                 }
             } else if (is_streaming) {
                 out.appendSlice(a, D) catch {};
                 out.appendSlice(a, Pal.fg_dim) catch {};
                 out.appendSlice(a, "(waiting...)") catch {};
+                out.appendSlice(a, R) catch {};
+            }
+            if (is_streaming) {
+                out.appendSlice(a, if (self.cursor_visible) Pal.cyan else Pal.fg_dim) catch {};
+                out.appendSlice(a, "▍") catch {};
                 out.appendSlice(a, R) catch {};
             }
 
@@ -3702,9 +4366,7 @@ pub const App = struct {
                 if (th.len > 0) {
                     const show_thinking = !m.think_collapsed or is_streaming;
                     out.appendSlice(a, "\n") catch {};
-                    out.appendSlice(a, D) catch {};
-                    out.appendSlice(a, "│   ") catch {};
-                    out.appendSlice(a, R) catch {};
+                    out.appendSlice(a, "    ") catch {};
                     const toggle_icon: []const u8 = if (show_thinking) "▾" else "▸";
                     out.appendSlice(a, Pal.cyan) catch {};
                     out.appendSlice(a, toggle_icon) catch {};
@@ -3724,8 +4386,7 @@ pub const App = struct {
             // Tool calls
             if (m.tool_calls.items.len > 0) {
                 out.appendSlice(a, "\n") catch {};
-                out.appendSlice(a, D) catch {};
-                out.appendSlice(a, "│   ") catch {};
+                out.appendSlice(a, "    ") catch {};
                 for (m.tool_calls.items) |tc| {
                     const tc_icon: []const u8 = switch (tc.status) {
                         .running => "◐", .success => "✓", .failed => "✗",
@@ -3745,43 +4406,37 @@ pub const App = struct {
             }
 
             if (i + 1 < total) {
-                out.appendSlice(a, "\n") catch {};
+                out.appendSlice(a, "\n\n") catch {};
             }
         }
     }
 
     fn renderClaudeWelcome(self: *const App, lines: *std.ArrayList(u8), a: std.mem.Allocator, w: u16) void {
-        _ = self; _ = w;
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, "│") catch {};
-        lines.appendSlice(a, R) catch {};
+        _ = self;
+        _ = w;
         lines.appendSlice(a, "\n") catch {};
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, "│") catch {};
-        lines.appendSlice(a, R) catch {};
         lines.appendSlice(a, "  ") catch {};
         lines.appendSlice(a, B) catch {};
-        lines.appendSlice(a, Pal.yellow) catch {};
+        lines.appendSlice(a, Pal.cyan) catch {};
         lines.appendSlice(a, "zeepseek") catch {};
         lines.appendSlice(a, R) catch {};
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, " — Claude CLI style TUI") catch {};
-        lines.appendSlice(a, R) catch {};
-        lines.appendSlice(a, "\n") catch {};
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, "│") catch {};
-        lines.appendSlice(a, R) catch {};
+        lines.appendSlice(a, "\n\n") catch {};
         lines.appendSlice(a, "  ") catch {};
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, "Type a message to chat, or / for commands") catch {};
+        lines.appendSlice(a, Pal.fg) catch {};
+        lines.appendSlice(a, "Type a message, or / for commands.") catch {};
         lines.appendSlice(a, R) catch {};
-        lines.appendSlice(a, "\n") catch {};
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, "│") catch {};
-        lines.appendSlice(a, R) catch {};
+        lines.appendSlice(a, "\n\n") catch {};
         lines.appendSlice(a, "  ") catch {};
-        lines.appendSlice(a, D) catch {};
-        lines.appendSlice(a, "Press Ctrl+P or / to open command palette") catch {};
+        lines.appendSlice(a, Pal.cyan) catch {};
+        lines.appendSlice(a, "▸ 新会话") catch {};
+        lines.appendSlice(a, R) catch {};
+        lines.appendSlice(a, "\n\n") catch {};
+        lines.appendSlice(a, "  ") catch {};
+        lines.appendSlice(a, Pal.fg_dim) catch {};
+        lines.appendSlice(a, "最近") catch {};
+        lines.appendSlice(a, "\n") catch {};
+        lines.appendSlice(a, "  ") catch {};
+        lines.appendSlice(a, "/sessions") catch {};
         lines.appendSlice(a, R) catch {};
     }
 
@@ -3793,7 +4448,7 @@ pub const App = struct {
         buf.deinit(a);
     }
 
-    fn renderClaudePlainContent(self: *const App, lines: *std.ArrayList(u8), a: std.mem.Allocator, content: []const u8, w: u16) void {
+    fn renderClaudePlainContent(self: *const App, lines: *std.ArrayList(u8), a: std.mem.Allocator, content: []const u8, w: u16, ink: []const u8) void {
         _ = self;
         var iter = std.mem.splitScalar(u8, content, '\n');
         var first = true;
@@ -3801,7 +4456,8 @@ pub const App = struct {
             if (!first) lines.appendSlice(a, "\n") catch {};
             first = false;
             const wrapped = ansi_text.wrapLine(a, line, w) catch {
-                lines.appendSlice(a, Pal.fg) catch {};
+                lines.appendSlice(a, B) catch {};
+                lines.appendSlice(a, ink) catch {};
                 lines.appendSlice(a, line) catch {};
                 lines.appendSlice(a, R) catch {};
                 continue;
@@ -3809,80 +4465,12 @@ pub const App = struct {
             defer ansi_text.freeWrapped(a, wrapped);
             for (wrapped, 0..) |sub, idx| {
                 if (idx > 0) lines.appendSlice(a, "\n") catch {};
-                lines.appendSlice(a, Pal.fg) catch {};
+                lines.appendSlice(a, B) catch {};
+                lines.appendSlice(a, ink) catch {};
                 lines.appendSlice(a, sub) catch {};
                 lines.appendSlice(a, R) catch {};
             }
         }
-    }
-
-    // ── Claude-style right sidebar ──
-
-    fn renderClaudeSidebar(self: *const App, a: std.mem.Allocator, w: u16, h: u16) []const u8 {
-        var lines = std.ArrayList(u8).empty;
-        defer lines.deinit(a);
-
-        const ctx_pct: f64 = if (self.ctx_max > 0) @as(f64, @floatFromInt(self.tokens_used)) / @as(f64, @floatFromInt(self.ctx_max)) * 100.0 else 0.0;
-        const cache_pct: f64 = self.cache_hit_rate * 100.0;
-        const streaming = self.streaming_idx != null;
-
-        const rows = [_]struct { label: []const u8, value: []const u8, color: []const u8 }{
-            .{ .label = "model", .value = self.model, .color = Pal.fg },
-            .{ .label = "provider", .value = self.provider, .color = Pal.cyan },
-            .{ .label = "turn", .value = "", .color = Pal.yellow },
-            .{ .label = "context", .value = "", .color = if (ctx_pct > 70) Pal.red else Pal.green },
-            .{ .label = "cache", .value = "", .color = Pal.cyan },
-            .{ .label = "status", .value = if (streaming) "streaming" else "idle", .color = if (streaming) Pal.yellow else Pal.fg_dim },
-        };
-
-        var r: u16 = 0;
-        while (r < h) : (r += 1) {
-            lines.appendSlice(a, D) catch {};
-            lines.appendSlice(a, "│") catch {};
-            lines.appendSlice(a, R) catch {};
-            lines.appendSlice(a, " ") catch {};
-
-            if (r == 0) {
-                // Title
-                lines.appendSlice(a, B) catch {};
-                lines.appendSlice(a, Pal.fg_dim) catch {};
-                lines.appendSlice(a, "INFO") catch {};
-                lines.appendSlice(a, R) catch {};
-                self.padToCol(&lines, a, w - 2, 5); // leading space + "INFO"
-            } else if (r - 1 < rows.len) {
-                const row = rows[r - 1];
-                lines.appendSlice(a, Pal.fg_dim) catch {};
-                lines.appendSlice(a, row.label) catch {};
-                lines.appendSlice(a, "  ") catch {};
-                lines.appendSlice(a, R) catch {};
-                lines.appendSlice(a, row.color) catch {};
-                const val: []const u8 = if (row.value.len > 0) row.value else val: {
-                    if (std.mem.eql(u8, row.label, "turn")) {
-                        break :val std.fmt.allocPrint(a, "{d}", .{self.turn}) catch "";
-                    } else if (std.mem.eql(u8, row.label, "context")) {
-                        break :val std.fmt.allocPrint(a, "{d:.0}%", .{ctx_pct}) catch "";
-                    } else if (std.mem.eql(u8, row.label, "cache")) {
-                        break :val std.fmt.allocPrint(a, "{d:.0}%", .{cache_pct}) catch "";
-                    }
-                    break :val "";
-                };
-                defer if (row.value.len == 0 and val.len > 0) a.free(@constCast(val));
-                lines.appendSlice(a, val) catch {};
-                lines.appendSlice(a, R) catch {};
-                const used = 1 + row.label.len + 2 + val.len; // leading space + label + gap + value
-                self.padToCol(&lines, a, w - 2, used);
-            } else {
-                // Empty rows
-                self.padToCol(&lines, a, w - 2, 1); // leading space only
-            }
-
-            lines.appendSlice(a, D) catch {};
-            lines.appendSlice(a, "│") catch {};
-            lines.appendSlice(a, R) catch {};
-            if (r + 1 < h) lines.appendSlice(a, "\n") catch {};
-        }
-
-        return lines.toOwnedSlice(a) catch "";
     }
 
     fn renderClaudeSubAgentPanel(self: *const App, a: std.mem.Allocator, w: u16, h: u16) []const u8 {
@@ -3926,12 +4514,19 @@ pub const App = struct {
         return join.vertical(a, .left, lines.items) catch "";
     }
 
-    fn padToCol(self: *const App, out: *std.ArrayList(u8), a: std.mem.Allocator, target: u16, used: usize) void {
-        _ = self;
-        if (used < target) {
-            var p = used;
-            while (p < target) : (p += 1) { out.appendSlice(a, " ") catch {}; }
+    fn fitFrame(a: std.mem.Allocator, text: []const u8, width: u16, height: u16) ![]const u8 {
+        if (height == 0 or width == 0) return try a.dupe(u8, "");
+        var rows = std.ArrayList([]const u8).empty;
+        defer rows.deinit(a);
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            if (rows.items.len >= height) break;
+            try rows.append(a, line);
         }
+        while (rows.items.len < height) try rows.append(a, "");
+        const joined = try join.vertical(a, .left, rows.items);
+        defer a.free(joined);
+        return try enforceWidth(a, joined, width);
     }
 
     /// Pad or truncate every line of a multi-line string to an exact visual width.
@@ -3964,6 +4559,51 @@ pub const App = struct {
     /// lines. Multiple slices are treated as one continuous stream of text
     /// (so callers can pass a cached history prefix and a fresh tail without
     /// copying them into a combined buffer first).
+    fn lineIsBlank(line: []const u8) bool {
+        var i: usize = 0;
+        while (i < line.len) {
+            if (line[i] == 0x1b) {
+                i += 1;
+                if (i < line.len and line[i] == '[') {
+                    i += 1;
+                    while (i < line.len and !((line[i] >= 'A' and line[i] <= 'Z') or (line[i] >= 'a' and line[i] <= 'z'))) i += 1;
+                    if (i < line.len) i += 1;
+                }
+                continue;
+            }
+            if (line[i] != ' ' and line[i] != '\t') return false;
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Move a short block into the vertical middle of `height` rows.
+    /// Returns `text` unchanged when the block already fills the frame.
+    fn centerShortBlock(a: std.mem.Allocator, text: []const u8, height: u16) ![]const u8 {
+        if (height == 0 or text.len == 0) return text;
+        var rows = std.ArrayList([]const u8).empty;
+        defer rows.deinit(a);
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| try rows.append(a, line);
+        var begin: usize = 0;
+        var end = rows.items.len;
+        while (begin < end and lineIsBlank(rows.items[begin])) begin += 1;
+        while (end > begin and lineIsBlank(rows.items[end - 1])) end -= 1;
+        const content_n = end - begin;
+        if (content_n == 0 or content_n >= height) return text;
+        const top: usize = (height - content_n) / 2;
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(a);
+        var row: usize = 0;
+        while (row < height) : (row += 1) {
+            if (row > 0) try buf.append(a, '\n');
+            if (row >= top and row < top + content_n) {
+                try buf.appendSlice(a, rows.items[begin + (row - top)]);
+            }
+        }
+        return try buf.toOwnedSlice(a);
+    }
+
     fn clipFromBottom(a: std.mem.Allocator, texts: []const []const u8, target_h: u16, scroll_offset: u16) ![]const u8 {
         if (target_h == 0) return try a.dupe(u8, "");
         var list = std.ArrayList([]const u8).empty;
@@ -4197,6 +4837,96 @@ pub const App = struct {
 
 };
 
+fn localClock(buf: *[5]u8) []const u8 {
+    if (comptime @import("builtin").os.tag == .windows) return "--:--";
+    return localClockPosix(buf);
+}
+
+fn localClockPosix(buf: *[5]u8) []const u8 {
+    const Tm = extern struct {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: ?[*:0]const u8,
+    };
+    const libc = struct {
+        extern "c" fn time(tloc: ?*std.c.time_t) std.c.time_t;
+        extern "c" fn localtime(timer: *const std.c.time_t) ?*Tm;
+    };
+    var now: std.c.time_t = libc.time(null);
+    const tm = libc.localtime(&now) orelse return "--:--";
+    const hour: u32 = @intCast(tm.tm_hour);
+    const minute: u32 = @intCast(tm.tm_min);
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}", .{ hour, minute }) catch "--:--";
+}
+
+fn rsiProbe(_: std.mem.Allocator, harness: *const rsi_mod.Harness, goal: []const u8) !rsi_mod.Trajectory {
+    var errors: u32 = if (std.mem.startsWith(u8, goal, "fail")) 1 else 0;
+    if (errors > 0) {
+        for (harness.plan_steps) |step| {
+            if (std.mem.eql(u8, step, rsi_mod.verify_step)) errors = 0;
+        }
+        if (std.mem.indexOf(u8, harness.system_prompt, rsi_mod.evidence_clause) != null) errors = 0;
+    }
+    return .{
+        .version = harness.version,
+        .goal = goal,
+        .trace = goal,
+        .error_count = errors,
+        .duration_ms = 1,
+    };
+}
+
+const BgJob = struct {
+    io: std.Io,
+    api_key: []u8,
+    model: []u8,
+    endpoint: []u8,
+    user_prompt: []u8,
+    system_prompt: []const u8,
+    ready: *std.atomic.Value(bool),
+    slot: *?[]u8,
+    id_slot: *?[]u8,
+    busy: *std.atomic.Value(bool),
+    publish_failure: bool,
+    id_copy: ?[]u8,
+};
+
+fn modelJobThread(job: *BgJob) void {
+    const page = std.heap.page_allocator;
+    var published = false;
+    defer {
+        page.free(job.api_key);
+        page.free(job.model);
+        page.free(job.endpoint);
+        page.free(job.user_prompt);
+        if (!published) if (job.id_copy) |id| page.free(id);
+        job.busy.store(false, .release);
+        page.destroy(job);
+    }
+
+    var client = stream_client_mod.DeepSeekStreamClient.init(page, job.io, null, null);
+    client.endpoint = job.endpoint;
+    defer client.deinit();
+    const empty: []const stream_client_mod.CtxItem = &.{};
+    const summary = client.sendMessageSync(job.api_key, job.user_prompt, empty, job.model, CacheDecision.none, job.system_prompt, null) catch null;
+    if (summary) |text| {
+        job.slot.* = @constCast(text);
+    } else if (job.publish_failure) {
+        job.slot.* = page.dupe(u8, "Sub-agent request failed.") catch return;
+    } else return;
+    if (job.id_copy) |id| job.id_slot.* = id;
+    published = true;
+    job.ready.store(true, .release);
+}
+
 pub fn main(init: std.process.Init) !void {
     var program = zz.Program(App).initWithOptions(init.gpa, init.io, init.environ_map, .{
         .mouse = true,
@@ -4210,6 +4940,7 @@ fn makeTestApp(alloc: std.mem.Allocator) App {
     app.messages = .empty;
     app.alloc = alloc;
     app.scroll_offset = 0;
+    app.scroll_visual = 0;
     app.auto_scroll = true;
     app.streaming_idx = null;
     app.text_input = zz.components.TextInput.init(alloc);
@@ -4221,6 +4952,7 @@ fn makeTestApp(alloc: std.mem.Allocator) App {
         break :blk ta;
     };
     app.palette = zz.components.CommandPalette.init(alloc) catch unreachable;
+    app.palette_open = false;
     for (SlashDispatcher.Dispatcher.commands()) |cmd| {
         app.palette.addCommand(.{
             .id = cmd.id,
@@ -4238,6 +4970,7 @@ fn makeTestApp(alloc: std.mem.Allocator) App {
     app.detail_title_buf = null;
     app.detail_copy_btn_idx = 0;
     app.show_subagents = false;
+    app.fleet_collapsed = false;
     app.subagents = .empty;
     app.stream_state = null;
     app.stream_thread = null;
@@ -4261,6 +4994,7 @@ fn makeTestApp(alloc: std.mem.Allocator) App {
     app.width = 80;
     app.height = 24;
     app.cursor_visible = true;
+    app.anim_tick = 0;
     app.toast = zz.components.Toast.init(alloc);
     app.theme_manager = theme.ThemeManager.init(alloc);
     app.styles = theme.SemanticStyles.fromPalette(app.theme_manager.getPalette());
@@ -4274,6 +5008,22 @@ fn makeTestApp(alloc: std.mem.Allocator) App {
     app.sessions_picker = zz.components.List([]const u8).init(alloc);
     app.confirm_modal = zz.components.Modal.confirm("Confirm", "");
     app.confirm_action = null;
+    app.pending_tools = .empty;
+    app.tool_result_buf = .empty;
+    app.tool_prompt_body = null;
+    app.journal = null;
+    app.side_git = null;
+    app.rsi_engine = null;
+    app.rsi_full = null;
+    app.scheduler = null;
+    app.compact_busy = .init(false);
+    app.compact_ready = .init(false);
+    app.compact_reply = null;
+    app.sub_busy = .init(false);
+    app.sub_ready = .init(false);
+    app.sub_reply = null;
+    app.sub_reply_id = null;
+    app.sub_sched_id = 0;
     return app;
 }
 
@@ -4298,6 +5048,30 @@ fn makeTestCtx(alloc: std.mem.Allocator) zz.Context {
         .theme = zz.theme.Theme.fromPalette(zz.theme.Palette.default_dark),
         ._terminal = null,
     };
+}
+
+test "compact notice formats the message threshold" {
+    const alloc = std.testing.allocator;
+    var app = makeTestApp(alloc);
+    defer {
+        for (app.messages.items) |m| {
+            if (m.owns and m.content.len > 0) alloc.free(m.content);
+        }
+        app.messages.deinit(alloc);
+        app.text_input.deinit();
+        app.palette.deinit();
+        app.toast.deinit();
+        app.theme_manager.deinit();
+        app.search_query.deinit(alloc);
+    }
+    app.messages.append(alloc, .{ .role = .user, .content = "hi", .owns = false }) catch return;
+    app.compactContext();
+    var found = false;
+    for (app.messages.items) |m| {
+        try std.testing.expect(std.mem.indexOf(u8, m.content, "{d}") == null);
+        if (std.mem.indexOf(u8, m.content, "need >12") != null) found = true;
+    }
+    try std.testing.expect(found);
 }
 
 test "app init has zero messages" {
@@ -4569,7 +5343,7 @@ test "view with palette shows commands" {
         app.search_query.deinit(alloc);
         app.pending_data.deinit(alloc);
     }
-    app.palette.open();
+    app.openPalette();
     var ctx = zz.Context{
         .allocator = alloc, .persistent_allocator = alloc, .home_dir = "/tmp",
         .io = undefined, .width = 80, .height = 24, .frame = 0, .elapsed = 0, .delta = 0,
@@ -4604,7 +5378,7 @@ test "view sidebar contains model and metrics" {
     const output = app.view(&ctx);
     try std.testing.expect(std.mem.indexOf(u8, output, "deepseek-chat") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "zeepseek") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "turn=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "turn ") != null);
 }
 
 test "view input shows placeholder when empty" {
@@ -4644,7 +5418,7 @@ test "command palette fuzzy filter finds command" {
         app.pending_data.deinit(alloc);
     }
 
-    app.palette.open();
+    app.openPalette();
     const chars = &[_]u8{ 'c', 'l', 'e', 'a' };
     for (chars) |ch| {
         const ev = zz.KeyEvent{ .key = .{ .char = ch }, .modifiers = .{} };

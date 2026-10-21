@@ -1,0 +1,46 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zdoc
+        run: |
+          curl -fsSL -o zdoc.tar.xz \
+            https://github.com/chy3xyz/zdoc/releases/download/v0.17.0/x86_64-linux-musl.tar.xz
+          tar -xJf zdoc.tar.xz
+          install -m 755 zdoc /usr/local/bin/zdoc
+          zdoc version
+
+      - name: Build the manual
+        run: zdoc docs docs --title Zeepseek --url-prefix /zeepseek/ --output public --force
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

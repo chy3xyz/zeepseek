@@ -5,8 +5,7 @@
     .fingerprint = 0xd5ab6ede8e98f9ea,
     .dependencies = .{
         .zigzag = .{
-            .url = "https://github.com/chy3xyz/zigzag/archive/refs/heads/main.tar.gz",
-            .hash = "zigzag-0.1.2-YXwYS73qEQBeD8VBF4-h2aWZysZ-ELwC2gONo3qLuPhc",
+            .path = "../zigzag",
         },
     },
     .paths = .{

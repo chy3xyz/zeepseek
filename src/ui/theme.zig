@@ -488,50 +488,48 @@ pub const Pal = struct {
     pub const D = "\x1b[2m";
     pub const U = "\x1b[4m";
 
-    // Semantic colors (Catppuccin Mocha defaults)
-    pub const fg = colorToAnsi(rgb(205, 214, 244));
-    pub const fg_dim = colorToAnsi(rgb(108, 112, 134));
-    pub const fg_bright = colorToAnsi(rgb(245, 245, 245));
+    // Night phosphor. High contrast on a black terminal, not a washed pastel.
+    pub const fg = colorToAnsi(rgb(232, 242, 255));
+    pub const fg_dim = colorToAnsi(rgb(120, 138, 168));
+    pub const fg_bright = colorToAnsi(rgb(255, 255, 255));
 
-    // Role colors
-    pub const user = colorToAnsi(rgb(137, 180, 250)); // Blue
-    pub const assistant = colorToAnsi(rgb(166, 227, 161)); // Green
-    pub const system = colorToAnsi(rgb(249, 226, 175)); // Yellow
-    pub const tool = colorToAnsi(rgb(255, 184, 108)); // Orange
+    pub const user = colorToAnsi(rgb(130, 178, 255));
+    /// Deep ink for the user's own words. Stays readable on a white terminal.
+    pub const user_ink = colorToAnsi(rgb(0, 42, 128));
+    pub const assistant = colorToAnsi(rgb(57, 255, 176));
+    pub const system = colorToAnsi(rgb(255, 209, 102));
+    pub const tool = colorToAnsi(rgb(255, 159, 67));
 
-    // Accent colors
-    pub const cyan = colorToAnsi(rgb(139, 233, 253));
-    pub const green = colorToAnsi(rgb(166, 227, 161));
-    pub const yellow = colorToAnsi(rgb(249, 226, 175));
-    pub const pink = colorToAnsi(rgb(245, 194, 231));
-    pub const red = colorToAnsi(rgb(243, 139, 168));
-    pub const orange = colorToAnsi(rgb(255, 184, 108));
-    pub const blue = colorToAnsi(rgb(137, 180, 250));
-    pub const mauve = colorToAnsi(rgb(203, 166, 247));
+    pub const cyan = colorToAnsi(rgb(0, 229, 255));
+    pub const green = colorToAnsi(rgb(57, 255, 176));
+    pub const yellow = colorToAnsi(rgb(255, 209, 102));
+    pub const pink = colorToAnsi(rgb(255, 143, 214));
+    pub const red = colorToAnsi(rgb(255, 92, 122));
+    pub const orange = colorToAnsi(rgb(255, 159, 67));
+    pub const blue = colorToAnsi(rgb(130, 178, 255));
+    pub const mauve = colorToAnsi(rgb(196, 132, 255));
 
-    // Semantic
-    pub const success = colorToAnsi(rgb(166, 227, 161));
-    pub const warning = colorToAnsi(rgb(249, 226, 175));
-    pub const error_color = colorToAnsi(rgb(243, 139, 168));
-    pub const info = colorToAnsi(rgb(139, 233, 253));
-    pub const thinking = colorToAnsi(rgb(245, 194, 231));
-    pub const tool_call = colorToAnsi(rgb(148, 226, 213));
-    pub const prompt_color = colorToAnsi(rgb(166, 173, 200));
+    pub const success = colorToAnsi(rgb(57, 255, 176));
+    pub const warning = colorToAnsi(rgb(255, 209, 102));
+    pub const error_color = colorToAnsi(rgb(255, 92, 122));
+    pub const info = colorToAnsi(rgb(0, 229, 255));
+    pub const thinking = colorToAnsi(rgb(196, 132, 255));
+    pub const tool_call = colorToAnsi(rgb(0, 229, 255));
+    pub const prompt_color = colorToAnsi(rgb(186, 204, 230));
 
-    // Code
-    pub const code_fg = colorToAnsi(rgb(245, 245, 245));
-    pub const code_keyword = colorToAnsi(rgb(245, 194, 231));
-    pub const code_string = colorToAnsi(rgb(166, 227, 161));
-    pub const code_comment = colorToAnsi(rgb(108, 112, 134));
-    pub const code_number = colorToAnsi(rgb(255, 184, 108));
-    pub const code_function = colorToAnsi(rgb(139, 233, 253));
-    pub const code_type = colorToAnsi(rgb(249, 226, 175));
+    pub const code_fg = colorToAnsi(rgb(232, 242, 255));
+    pub const code_keyword = colorToAnsi(rgb(255, 143, 214));
+    pub const code_string = colorToAnsi(rgb(57, 255, 176));
+    pub const code_comment = colorToAnsi(rgb(120, 138, 168));
+    pub const code_number = colorToAnsi(rgb(255, 159, 67));
+    pub const code_function = colorToAnsi(rgb(0, 229, 255));
+    pub const code_type = colorToAnsi(rgb(255, 209, 102));
 
-    // Backgrounds (24-bit)
-    pub const bg_surface = "\x1b[48;2;30;30;46m";
-    pub const bg_code = "\x1b[48;2;40;42;54m";
-    pub const bg_code_inline = "\x1b[48;2;50;52;64m";
-    pub const bg_highlight = "\x1b[48;2;249;226;175;38;2;30;30;46m";
+    pub const bg_void = "\x1b[48;2;8;12;20m";
+    pub const bg_surface = "\x1b[48;2;12;18;32m";
+    pub const bg_code = "\x1b[48;2;10;16;28m";
+    pub const bg_code_inline = "\x1b[48;2;18;28;46m";
+    pub const bg_highlight = "\x1b[48;2;255;209;102;38;2;8;12;20m";
 };
 
 // ═══════════════════════════════════════════════════════════════════════

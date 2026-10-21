@@ -39,7 +39,6 @@ pub fn runArgv(
             if (n_read <= 0) break;
             try stdout.appendSlice(alloc, buf[0..@intCast(n_read)]);
         }
-        out.close(io);
     }
     if (child.stderr) |err_pipe| {
         var buf: [4096]u8 = undefined;
@@ -48,7 +47,6 @@ pub fn runArgv(
             if (n_read <= 0) break;
             try stderr.appendSlice(alloc, buf[0..@intCast(n_read)]);
         }
-        err_pipe.close(io);
     }
 
     const term = child.wait(io) catch {
@@ -107,4 +105,16 @@ pub fn runGit(
     try argv.append(alloc, "git");
     try argv.appendSlice(alloc, args);
     return runArgv(alloc, repo, argv.items);
+}
+
+test "runArgv echoes token" {
+    const alloc = std.testing.allocator;
+    const result = runArgv(alloc, "/tmp", &.{ "/bin/echo", "zeepseek-echo-token" }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer alloc.free(result.output);
+
+    try std.testing.expect(result.success);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "zeepseek-echo-token") != null);
 }

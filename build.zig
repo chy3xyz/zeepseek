@@ -28,6 +28,9 @@ pub fn build(b: *std.Build) void {
     });
     root_mod.addImport("c", c_mod);
     root_mod.addImport("zigzag", zigzag_dep.module("zigzag"));
+    if (target.result.os.tag == .windows) {
+        root_mod.linkSystemLibrary("ws2_32", .{});
+    }
 
     const exe = b.addExecutable(.{
         .name = "zeepseek",

@@ -102,3 +102,29 @@ pub fn executeCommit(alloc: std.mem.Allocator, sandbox: ?*Sandbox, cwd: []const 
 
     return runGitCommand(alloc, resolved, &.{ "commit", "-m", message });
 }
+
+test "executeCommit: missing message argument" {
+    const alloc = std.testing.allocator;
+    const result = try executeCommit(alloc, null, "/tmp", .{
+        .index = 0,
+        .name = "git_commit",
+        .arguments = "{}",
+    });
+    defer alloc.free(result.output);
+
+    try std.testing.expect(!result.success);
+    try std.testing.expectEqualStrings("Missing message argument", result.err_msg.?);
+}
+
+test "executeStatus: missing cwd fails to spawn" {
+    const alloc = std.testing.allocator;
+    const result = try executeStatus(alloc, null, "", .{
+        .index = 0,
+        .name = "git_status",
+        .arguments = "{}",
+    });
+    defer alloc.free(result.output);
+
+    try std.testing.expect(!result.success);
+    try std.testing.expectEqualStrings("Failed to spawn git process", result.err_msg.?);
+}

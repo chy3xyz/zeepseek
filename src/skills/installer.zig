@@ -5,6 +5,18 @@ const Skill = skill_mod.Skill;
 const SkillError = skill_mod.SkillError;
 const manifest_mod = @import("manifest.zig");
 const ManifestParser = manifest_mod.ManifestParser;
+const process_mod = @import("../tools/process.zig");
+
+fn isGithubName(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, "..")) return false;
+    for (name) |ch| {
+        switch (ch) {
+            'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-' => {},
+            else => return false,
+        }
+    }
+    return true;
+}
 
 pub const Installer = struct {
     allocator: std.mem.Allocator,
@@ -21,16 +33,23 @@ pub const Installer = struct {
         self.allocator.free(self.user_agent);
     }
 
-    pub fn cloneFromGithub(self: *Installer, owner: []const u8, repo: []const u8, dest: []const u8) !void {
-        _ = self;
-        _ = owner;
-        _ = repo;
+    pub fn cloneFromGithub(self: *Installer, io: std.Io, owner: []const u8, repo: []const u8, dest: []const u8) !void {
+        if (!isGithubName(owner) or !isGithubName(repo)) return error.InvalidName;
+        if (!std.fs.path.isAbsolute(dest)) return error.NotAbsolute;
 
-        std.fs.makeDirAbsolute(dest) catch |err| {
-            if (err != error.PathAlreadyExists) return err;
+        std.Io.Dir.createDirAbsolute(io, dest, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
         };
 
-        std.debug.print("[SKILL] GitHub clone not implemented, use local path: {s}\n", .{dest});
+        const url = try std.fmt.allocPrint(self.allocator, "https://github.com/{s}/{s}.git", .{ owner, repo });
+        defer self.allocator.free(url);
+
+        const cwd = std.fs.path.dirname(dest) orelse dest;
+        const argv = [_][]const u8{ "git", "clone", "--depth", "1", url, dest };
+        const result = try process_mod.runArgv(self.allocator, cwd, &argv);
+        defer self.allocator.free(result.output);
+        if (!result.success) return error.CloneFailed;
     }
 
     pub fn parseManifest(self: *Installer, path: []const u8) !Skill {
@@ -90,3 +109,15 @@ pub const Installer = struct {
         return null;
     }
 };
+
+test "cloneFromGithub rejects traversal owner" {
+    const alloc = std.testing.allocator;
+    var installer = try Installer.init(alloc);
+    defer installer.deinit();
+
+    const dest = "/tmp/zeepseek-skill-clone-reject-owner";
+    std.Io.Dir.deleteDirAbsolute(std.testing.io, dest) catch {};
+
+    try std.testing.expectError(error.InvalidName, installer.cloneFromGithub(std.testing.io, "../x", "repo", dest));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, dest, .{}));
+}

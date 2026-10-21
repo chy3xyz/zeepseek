@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_io = @import("host_io.zig");
 const reasonix_mod = @import("../cache/reasonix.zig");
 const mmap_store_mod = @import("../storage/mmap_store.zig");
 const store_mod = @import("../storage/store.zig");
@@ -88,9 +89,7 @@ pub const IdleOptimizer = struct {
     }
 
     fn nowMs() i64 {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.REALTIME, &ts);
-        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+        return host_io.wallMillis();
     }
 
     pub fn notifyActivity(self: *Self) void {
@@ -105,11 +104,7 @@ pub const IdleOptimizer = struct {
     }
 
     fn sleepMs(ms: u64) void {
-        const ts = std.c.timespec{
-            .sec = @intCast(ms / 1000),
-            .nsec = @intCast((ms % 1000) * 1_000_000),
-        };
-        _ = std.c.nanosleep(&ts, null);
+        host_io.sleepMs(ms);
     }
 
     fn sleepInterval(ctx: *Self, ms: u64) void {

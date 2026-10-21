@@ -5,6 +5,84 @@ const RateLimiter = @import("http_client.zig").RateLimiter;
 const CircuitBreaker = @import("http_client.zig").CircuitBreaker;
 const CacheConfig = @import("http_client.zig").CacheConfig;
 
+fn humanHttpBody(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const plain = try inflateHttpBody(allocator, raw);
+    defer allocator.free(plain);
+    if (jsonStringField(plain, "message")) |msg| return allocator.dupe(u8, msg);
+    if (jsonStringField(plain, "error")) |msg| return allocator.dupe(u8, msg);
+    return sanitizeVisible(allocator, plain);
+}
+
+fn inflateHttpBody(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (!(raw.len >= 2 and raw[0] == 0x1f and raw[1] == 0x8b)) return allocator.dupe(u8, raw);
+    var src = std.Io.Reader.fixed(raw);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var decompress: http.Decompress = undefined;
+    const reader = http.Decompress.init(&decompress, &src, &window, .gzip);
+    return reader.allocRemaining(allocator, .limited(8192)) catch allocator.dupe(u8, "");
+}
+
+fn jsonStringField(json: []const u8, field: []const u8) ?[]const u8 {
+    var key_buf: [80]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "\"{s}\"", .{field}) catch return null;
+    const at = std.mem.indexOf(u8, json, key) orelse return null;
+    var i = at + key.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == ':')) i += 1;
+    if (i >= json.len or json[i] != '"') return null;
+    i += 1;
+    const start = i;
+    while (i < json.len and json[i] != '"') : (i += 1) {
+        if (json[i] == '\\' and i + 1 < json.len) i += 1;
+    }
+    if (i > json.len) return null;
+    return json[start..@min(i, json.len)];
+}
+
+fn sanitizeVisible(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (i + len > raw.len) break;
+        _ = std.unicode.utf8Decode(raw[i..][0..len]) catch {
+            i += 1;
+            continue;
+        };
+        if (len == 1) {
+            const c = raw[i];
+            if (c == '\n' or c == '\t' or (c >= 32 and c < 127)) try out.append(allocator, c);
+        } else {
+            try out.appendSlice(allocator, raw[i..][0..len]);
+        }
+        i += len;
+    }
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    const owned = if (trimmed.len == 0)
+        try allocator.dupe(u8, "request failed")
+    else
+        try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return owned;
+}
+
+test "humanHttpBody reads a json error message" {
+    const alloc = std.testing.allocator;
+    const text = try humanHttpBody(alloc, "{\"error\":{\"message\":\"Authentication Fails\",\"type\":\"authentication_error\"}}");
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("Authentication Fails", text);
+}
+
+test "humanHttpBody drops binary noise" {
+    const alloc = std.testing.allocator;
+    const text = try humanHttpBody(alloc, "\x1f\x00\xffok");
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("ok", text);
+}
+
 fn escapeJsonString(allocator: std.mem.Allocator, input: []const u8, output: *std.ArrayList(u8)) !void {
     for (input) |c| {
         switch (c) {
@@ -60,6 +138,17 @@ pub const DeepSeekStreamClient = struct {
         }
         self.response = null;
         self.http_client.deinit();
+    }
+
+    fn captureErrorBody(self: *DeepSeekStreamClient, response: *http.Client.Response, status: u16) void {
+        var err_reader_buf: [4096]u8 = undefined;
+        const err_reader = response.reader(&err_reader_buf);
+        const raw = err_reader.allocRemaining(self.allocator, .limited(4096)) catch null;
+        defer if (raw) |body| self.allocator.free(body);
+        const text = humanHttpBody(self.allocator, raw orelse "") catch return;
+        if (self.last_http_body) |old| self.allocator.free(old);
+        self.last_http_body = text;
+        self.last_http_status = status;
     }
 
     pub const StreamEvent = struct {
@@ -124,6 +213,7 @@ pub const DeepSeekStreamClient = struct {
 
         self.request = try self.http_client.request(.POST, uri, .{
             .extra_headers = &headers,
+            .headers = .{ .accept_encoding = .{ .override = "identity" } },
         });
         const req = &self.request.?;
 
@@ -140,13 +230,7 @@ pub const DeepSeekStreamClient = struct {
             }
 
             // Capture the response body so the UI can show *why* the request failed.
-            var err_reader_buf: [4096]u8 = undefined;
-            const err_reader = response.reader(&err_reader_buf);
-            const err_body = err_reader.allocRemaining(self.allocator, .limited(4096)) catch null;
-            if (self.last_http_body) |old| self.allocator.free(old);
-            self.last_http_body = err_body;
-            self.last_http_status = @intCast(status);
-
+            self.captureErrorBody(response, @intCast(status));
             return error.HttpError;
         }
 
@@ -217,6 +301,7 @@ pub const DeepSeekStreamClient = struct {
 
         var request = try self.http_client.request(.POST, uri, .{
             .extra_headers = &headers,
+            .headers = .{ .accept_encoding = .{ .override = "identity" } },
         });
         defer request.deinit();
         try request.sendBodyComplete(body);
@@ -226,12 +311,7 @@ pub const DeepSeekStreamClient = struct {
         const status = @intFromEnum(response.head.status);
         if (status < 200 or status >= 300) {
             if (self.circuit_breaker) |cb| cb.recordFailure();
-            var err_reader_buf: [4096]u8 = undefined;
-            const err_reader = response.reader(&err_reader_buf);
-            const err_body = err_reader.allocRemaining(self.allocator, .limited(4096)) catch null;
-            if (self.last_http_body) |old| self.allocator.free(old);
-            self.last_http_body = err_body;
-            self.last_http_status = @intCast(status);
+            self.captureErrorBody(&response, @intCast(status));
             return error.HttpError;
         }
         if (self.circuit_breaker) |cb| cb.recordSuccess();

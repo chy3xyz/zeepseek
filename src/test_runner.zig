@@ -51,6 +51,14 @@ const _deepseek_client = @import("net/deepseek_client.zig");
 const _app = @import("ui/app.zig");
 const _slash_command_dispatcher = @import("ui/slash_command_dispatcher.zig");
 const _ansi_text = @import("ui/ansi_text.zig");
+const _journal = @import("storage/journal.zig");
+const _rsi = @import("rsi/mod.zig");
+const _tool_web = @import("tools/web.zig");
+const _tool_git = @import("tools/git.zig");
+const _tool_process = @import("tools/process.zig");
+const _side_git = @import("workspace/side_git.zig");
+const _skills_installer = @import("skills/installer.zig");
+const _host_io = @import("utils/host_io.zig");
 
 
 

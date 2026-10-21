@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 
 pub const DeepSeekClient = @import("deepseek_client.zig").DeepSeekClient;
 pub const SSEStream = @import("sse.zig").SseStream;
@@ -130,11 +131,7 @@ pub const RateLimiter = struct {
             const elapsed_ms = (now - self.last_request_ts) * 1000;
             if (elapsed_ms < @as(i64, @intCast(self.min_interval_ms))) {
                 const sleep_ms = self.min_interval_ms - @as(u64, @intCast(elapsed_ms));
-                const ts = std.c.timespec{
-                    .sec = @intCast(sleep_ms / 1000),
-                    .nsec = @intCast((sleep_ms % 1000) * 1_000_000),
-                };
-                _ = std.c.nanosleep(&ts, null);
+                host_io.sleepMs(sleep_ms);
             }
         }
         self.last_request_ts = monotonicTimestamp();
@@ -182,15 +179,11 @@ pub const CircuitBreaker = struct {
 };
 
 fn wallTimestamp() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    return ts.sec;
+    return host_io.wallSeconds();
 }
 
 fn monotonicTimestamp() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC_RAW, &ts);
-    return ts.sec;
+    return host_io.monoSeconds();
 }
 
 test "cache config defaults" {

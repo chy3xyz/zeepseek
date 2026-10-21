@@ -11,6 +11,9 @@ pub const SideGit = struct {
     snapshot_count: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, workspace_path: []const u8) !SideGit {
+        // `/bin/sh -c 'cd ""'` succeeds and would `git init` the process cwd.
+        if (workspace_path.len == 0) return error.EmptyWorkspace;
+
         var sg = SideGit{
             .io = io,
             .alloc = alloc,
@@ -163,4 +166,33 @@ pub const SideGit = struct {
 pub const SideGitError = error{
     NoSnapshotToRollback,
     CommandFailed,
+    EmptyWorkspace,
 };
+
+fn gitProbe(io: std.Io) bool {
+    const argv = &[_][]const u8{ "git", "--version" };
+    var child = std.process.spawn(io, .{ .argv = argv }) catch return false;
+    const term = child.wait(io) catch return false;
+    return term == .exited and term.exited == 0;
+}
+
+test "SideGit init rejects empty workspace path" {
+    try std.testing.expectError(error.EmptyWorkspace, SideGit.init(std.testing.allocator, std.testing.io, ""));
+}
+
+test "SideGit init enables snapshots in a fresh temp workspace" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &path_buf);
+
+    if (!gitProbe(std.testing.io)) return;
+
+    var sg = try SideGit.init(alloc, std.testing.io, path_buf[0..n]);
+    defer sg.deinit();
+
+    try std.testing.expect(sg.enabled);
+    try std.testing.expect(sg.snapshot_count >= 1);
+}

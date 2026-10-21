@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 const tokenizer_mod = @import("../utils/tokenizer.zig");
 const ZeepError = @import("../utils/error.zig").ZeepError;
 
@@ -305,9 +306,7 @@ pub const ContextManager = struct {
             else => "unknown",
         };
 
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.REALTIME, &ts);
-        const timestamp = ts.sec;
+        const timestamp = host_io.wallSeconds();
         try self.fold_history.append(self.arena.allocator(), FoldRecord{
             .timestamp = timestamp,
             .tokens_before = tokens_before,
@@ -390,6 +389,22 @@ pub const ContextManager = struct {
     };
 };
 
+fn fingerprintOf(system_prompt: []const u8, tools: []const u8, few_shots: []const u8) [32]u8 {
+    const parts = [_][]const u8{ system_prompt, tools, few_shots };
+    return hashParts(&parts);
+}
+
+fn hashParts(parts: []const []const u8) [32]u8 {
+    var total: usize = 0;
+    for (parts) |part| total += part.len;
+    if (total == 0) return @splat(0);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (parts) |part| hasher.update(part);
+    var hash: [32]u8 = undefined;
+    hasher.final(&hash);
+    return hash;
+}
+
 pub fn foldDecisionFromReasonix(r: anytype) FoldDecision {
     return switch (r) {
         .none => .none,
@@ -414,18 +429,8 @@ pub const ImmutablePrefix = struct {
         tools: []const u8,
         few_shots: []const u8,
     ) ImmutablePrefix {
-        const all = std.mem.concat(alloc, u8, &[_][]const u8{
-            system_prompt,
-            tools,
-            few_shots,
-        }) catch "";
-
-        var hash: [32]u8 = undefined;
-        if (all.len > 0) {
-            std.crypto.hash.sha2.Sha256.hash(all, &hash, .{});
-        } else {
-            @memset(&hash, 0);
-        }
+        _ = alloc;
+        const hash = fingerprintOf(system_prompt, tools, few_shots);
 
         return .{
             .system_prompt = system_prompt,
@@ -438,9 +443,8 @@ pub const ImmutablePrefix = struct {
     }
 
     pub fn deinit(self: *ImmutablePrefix, alloc: std.mem.Allocator) void {
-        alloc.free(self.system_prompt);
-        alloc.free(self.tools);
-        alloc.free(self.few_shots);
+        _ = self;
+        _ = alloc;
     }
 
     pub fn verify(self: *const ImmutablePrefix, other: [32]u8) bool {
@@ -452,15 +456,9 @@ pub const ImmutablePrefix = struct {
     }
 
     pub fn changed(self: *ImmutablePrefix, alloc: std.mem.Allocator) bool {
+        _ = alloc;
         self.change_counter += 1;
-        const all = std.mem.concat(alloc, u8, &[_][]const u8{
-            self.system_prompt,
-            self.tools,
-            self.few_shots,
-        }) catch return false;
-
-        var new_hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(all, &new_hash, .{});
+        const new_hash = fingerprintOf(self.system_prompt, self.tools, self.few_shots);
 
         const is_different = !std.mem.eql(u8, &self.fingerprint, &new_hash);
         if (is_different) {
@@ -751,11 +749,19 @@ test "immutable prefix version" {
 
     try std.testing.expectEqual(@as(u32, 1), prefix.version_());
 
-    _ = prefix.changed(alloc);
-    try std.testing.expectEqual(@as(u32, 2), prefix.version_());
+    try std.testing.expect(!prefix.changed(alloc));
+    try std.testing.expectEqual(@as(u32, 1), prefix.version_());
 
     const key = prefix.cacheKey();
     try std.testing.expect(key.len == 32);
+}
+
+test "immutable prefix changes when prompt changes" {
+    const alloc = std.testing.allocator;
+    var prefix = ImmutablePrefix.init(alloc, "system", "", "");
+    prefix.system_prompt = "other";
+    try std.testing.expect(prefix.changed(alloc));
+    try std.testing.expectEqual(@as(u32, 2), prefix.version_());
 }
 
 test "immutable prefix cache key stable" {
@@ -766,7 +772,7 @@ test "immutable prefix cache key stable" {
     _ = prefix.changed(alloc);
     const key2 = prefix.cacheKey();
 
-    try std.testing.expect(!std.mem.eql(u8, &key1, &key2));
+    try std.testing.expect(std.mem.eql(u8, &key1, &key2));
 }
 
 test "immutable prefix verify" {

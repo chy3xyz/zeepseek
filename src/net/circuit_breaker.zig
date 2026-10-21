@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 
 pub const CircuitState = enum { closed, open, half_open };
 
@@ -23,9 +24,7 @@ pub const CircuitBreaker = struct {
     }
 
     fn wallTimestamp() i64 {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.REALTIME, &ts);
-        return ts.sec;
+        return host_io.wallSeconds();
     }
 
     pub fn allowRequest(self: *CircuitBreaker) bool {

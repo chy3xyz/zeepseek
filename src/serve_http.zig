@@ -1,5 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
+const session_catalog = @import("storage/session_catalog.zig");
 
 const SockaddrIn = extern struct {
     sin_len: u8 = @sizeOf(SockaddrIn),
@@ -73,6 +75,7 @@ pub const HttpServer = struct {
     }
 
     pub fn start(self: *HttpServer) !void {
+        if (comptime builtin.os.tag == .windows) try startWinsock();
         const sockfd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
         if (sockfd < 0) return error.SocketCreateFailed;
         errdefer { _ = c.close(sockfd); }
@@ -80,14 +83,10 @@ pub const HttpServer = struct {
         var opt: i32 = 1;
         _ = c.setsockopt(sockfd, c.SOL_SOCKET, c.SO_REUSEADDR, @ptrCast(&opt), @sizeOf(i32));
 
-        var addr: SockaddrIn = .{
-            .sin_len = @sizeOf(SockaddrIn),
-            .sin_family = @as(u8, @intCast(c.AF_INET)),
-            .sin_port = c.htons(self.port),
-            .sin_addr = 0,
-            .sin_zero = @splat(0),
-        };
-        const bind_result = c.bind(sockfd, @ptrCast(&addr), @sizeOf(SockaddrIn));
+        const bind_result = if (comptime builtin.os.tag == .windows)
+            bindWindows(sockfd, self.port)
+        else
+            bindPosix(sockfd, self.port);
         if (bind_result < 0) return error.BindFailed;
         if (c.listen(sockfd, 128) < 0) return error.ListenFailed;
 
@@ -179,8 +178,81 @@ fn handleHealth(conn_fd: i32, ctx: *HttpServer) !void {
 }
 
 fn handleListSessions(conn_fd: i32, ctx: *HttpServer) !void {
-    _ = ctx;
-    try sendJson(conn_fd, 200, "[{\"id\":\"sess_default\",\"title\":\"Demo Session\"}]");
+    const metas = session_catalog.list(ctx.allocator) catch {
+        try sendJson(conn_fd, 200, "[]");
+        return;
+    };
+    defer session_catalog.deinitList(ctx.allocator, metas);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(ctx.allocator);
+    try body.append(ctx.allocator, '[');
+    for (metas, 0..) |meta, i| {
+        if (i != 0) try body.append(ctx.allocator, ',');
+        try body.appendSlice(ctx.allocator, "{\"id\":\"");
+        try appendJsonString(ctx.allocator, &body, meta.id);
+        try body.appendSlice(ctx.allocator, "\",\"title\":\"");
+        try appendJsonString(ctx.allocator, &body, meta.first_user_prompt);
+        const tail = try std.fmt.allocPrint(ctx.allocator, "\",\"messages\":{d},\"timestamp\":{d}}}", .{ meta.message_count, meta.timestamp });
+        defer ctx.allocator.free(tail);
+        try body.appendSlice(ctx.allocator, tail);
+    }
+    try body.append(ctx.allocator, ']');
+    try sendJson(conn_fd, 200, body.items);
+}
+
+fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    for (text) |byte| switch (byte) {
+        '"' => try out.appendSlice(allocator, "\\\""),
+        '\\' => try out.appendSlice(allocator, "\\\\"),
+        '\n' => try out.appendSlice(allocator, "\\n"),
+        '\r' => try out.appendSlice(allocator, "\\r"),
+        else => try out.append(allocator, byte),
+    };
+}
+
+fn bindPosix(sockfd: i32, port: u16) c_int {
+    var addr: SockaddrIn = .{
+        .sin_len = @sizeOf(SockaddrIn),
+        .sin_family = @as(u8, @intCast(c.AF_INET)),
+        .sin_port = c.htons(port),
+        .sin_addr = 0,
+        .sin_zero = @splat(0),
+    };
+    return c.bind(sockfd, @ptrCast(&addr), @sizeOf(SockaddrIn));
+}
+
+fn bindWindows(sockfd: i32, port: u16) c_int {
+    const Addr = extern struct {
+        family: u16,
+        port: u16,
+        addr: u32,
+        zero: [8]u8,
+    };
+    var addr = Addr{
+        .family = @intCast(c.AF_INET),
+        .port = c.htons(port),
+        .addr = 0,
+        .zero = @splat(0),
+    };
+    return c.bind(sockfd, @ptrCast(&addr), @sizeOf(Addr));
+}
+
+fn startWinsock() !void {
+    const ws = struct {
+        const Data = extern struct {
+            version: u16,
+            high_version: u16,
+            description: [257]u8,
+            system_status: [129]u8,
+            max_sockets: u16,
+            max_udp: u16,
+            vendor_info: ?*u8,
+        };
+        extern "ws2_32" fn WSAStartup(version_requested: u16, data: *Data) c_int;
+    };
+    var data: ws.Data = undefined;
+    if (ws.WSAStartup(0x0202, &data) != 0) return error.SocketCreateFailed;
 }
 
 fn handleChat(conn_fd: i32, raw_request: []const u8, ctx: *HttpServer) !void {

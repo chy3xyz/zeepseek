@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 
 pub const RateLimitConfig = struct {
     max_requests: u32 = 100,
@@ -79,9 +80,7 @@ pub const RateLimiter = struct {
     }
 
     fn nowMs() i64 {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.REALTIME, &ts);
-        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+        return host_io.wallMillis();
     }
 
     pub fn check(self: *RateLimiter, identifier: []const u8) bool {

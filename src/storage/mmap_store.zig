@@ -400,3 +400,27 @@ pub const MmapStore = struct {
         _ = meta_path;
     }
 };
+
+test "MmapStore put get missing key and delete" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &dir_buf);
+    const hot_path = try std.fs.path.join(alloc, &.{ dir_buf[0..dir_len], "hot.mdb" });
+    defer alloc.free(hot_path);
+
+    const page = std.heap.page_size_min;
+    var store = try MmapStore.init(alloc, hot_path, page, page);
+    defer store.deinit();
+
+    try std.testing.expect(store.get("missing") == null);
+
+    try store.put("alpha", "bravo");
+    const got = store.get("alpha") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("bravo", got);
+
+    try store.delete("alpha");
+    try std.testing.expect(store.get("alpha") == null);
+}

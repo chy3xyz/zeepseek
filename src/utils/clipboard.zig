@@ -7,6 +7,7 @@
 //! - Windows: clip (via cmd /c clip)
 
 const std = @import("std");
+const host_io = @import("host_io.zig");
 
 pub const ClipboardError = error{
     ClipboardCommandNotFound,
@@ -83,13 +84,9 @@ fn commandExists(allocator: std.mem.Allocator, name: []const u8) bool {
         defer allocator.free(path_z);
         @memcpy(path_z, full_path);
 
-        const fd = std.c.open(
-            @ptrCast(path_z.ptr),
-            .{ .ACCMODE = .RDONLY },
-            @as(std.c.mode_t, 0),
-        );
+        const fd = host_io.open(@ptrCast(path_z.ptr), .{}, 0);
         if (fd >= 0) {
-            _ = std.c.close(fd);
+            _ = host_io.close(fd);
             return true;
         }
     }

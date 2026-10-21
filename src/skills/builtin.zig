@@ -5,6 +5,14 @@ const Command = skill_mod.Command;
 const PromptTemplate = skill_mod.PromptTemplate;
 const Source = skill_mod.Source;
 
+pub fn builtinNames() []const []const u8 {
+    return &.{
+        "design-review",
+        "investigate",
+        "health",
+    };
+}
+
 fn dupTools(alloc: std.mem.Allocator, names: []const []const u8) ![]const []const u8 {
     var tools = try alloc.alloc([]const u8, names.len);
     errdefer alloc.free(tools);

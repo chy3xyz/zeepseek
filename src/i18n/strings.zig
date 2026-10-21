@@ -76,7 +76,7 @@ const en_strings = Strings{
     .tool_git_push = "Git Push",
     .tool_web_search = "Web Search",
     .tool_web_fetch = "Web Fetch",
-    .prompt_placeholder = "Type a message...",
+    .prompt_placeholder = "Type a message, or / for commands",
     .subagent_panel_title = "SubAgents",
     .subagent_no_tasks = "(no tasks)",
 };
@@ -207,11 +207,18 @@ pub fn getStrings(locale: Locale) Strings {
 }
 
 pub fn localeFromEnvlang(env_lang: []const u8) Locale {
-    const lower = std.ascii.toLowerString(env_lang);
-    if (std.mem.startsWith(u8, lower, "ja")) return .ja;
-    if (std.mem.startsWith(u8, lower, "zh")) return .zh_Hans;
-    if (std.mem.startsWith(u8, lower, "pt")) return .pt_BR;
+    if (startsWithIgnoreCase(env_lang, "ja")) return .ja;
+    if (startsWithIgnoreCase(env_lang, "zh")) return .zh_Hans;
+    if (startsWithIgnoreCase(env_lang, "pt")) return .pt_BR;
     return .en;
+}
+
+fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
+    if (s.len < prefix.len) return false;
+    for (prefix, 0..) |ch, i| {
+        if (std.ascii.toLower(s[i]) != std.ascii.toLower(ch)) return false;
+    }
+    return true;
 }
 
 test "locale from envlang" {

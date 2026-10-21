@@ -10,6 +10,7 @@
 //! existing `App.loadSession` path.
 
 const std = @import("std");
+const host_io = @import("../utils/host_io.zig");
 
 pub const SessionMeta = struct {
     /// Session id, e.g. "default" or "session-1749...". Allocated by
@@ -33,7 +34,7 @@ const HEADER_LEN: usize = 22;
 const PREVIEW_MAX: usize = 80;
 
 pub fn list(allocator: std.mem.Allocator) ![]SessionMeta {
-    const home_ptr = std.c.getenv("HOME") orelse return &[_]SessionMeta{};
+    const home_ptr = std.c.getenv("HOME") orelse std.c.getenv("USERPROFILE") orelse return &[_]SessionMeta{};
     const home = std.mem.sliceTo(home_ptr, 0);
     if (home.len == 0) return &[_]SessionMeta{};
 
@@ -41,9 +42,7 @@ pub fn list(allocator: std.mem.Allocator) ![]SessionMeta {
     _ = std.fmt.bufPrintSentinel(&dir_buf, "{s}/.zeepseek/sessions", .{home}, 0) catch return &[_]SessionMeta{};
 
     // Probe the directory; missing dir means no saved sessions yet.
-    const probe = std.c.open(&dir_buf, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (probe < 0) return &[_]SessionMeta{};
-    _ = std.c.close(probe);
+    if (!host_io.isDirectory(&dir_buf)) return &[_]SessionMeta{};
 
     var metas = std.ArrayList(SessionMeta).empty;
     errdefer {
@@ -51,25 +50,10 @@ pub fn list(allocator: std.mem.Allocator) ![]SessionMeta {
         metas.deinit(allocator);
     }
 
-    // Open the directory and iterate entries. We use a tiny POSIX
-    // scandir-style readdir loop via std.c.opendir / readdir to keep
-    // this module dependency-free.
-    const dir_handle = std.c.opendir(&dir_buf) orelse return &[_]SessionMeta{};
-    defer _ = std.c.closedir(dir_handle);
+    var dir = host_io.DirIter.open(&dir_buf) orelse return &[_]SessionMeta{};
+    defer dir.close();
 
-    while (std.c.readdir(dir_handle)) |entry| {
-        // dirent64 has a flexible-array `name: [0]u8` that
-        // immediately follows the fixed prefix. The actual bytes
-        // up to entry.reclen are the (null-terminated) name. Scan
-        // for the first NUL to get a bounded slice.
-        const name_start: [*]u8 = @ptrCast(&entry.name);
-        const max_name_len: usize = if (entry.reclen > @sizeOf(std.os.linux.dirent64))
-            entry.reclen - @sizeOf(std.os.linux.dirent64)
-        else
-            0;
-        const name_len = std.mem.indexOfScalar(u8, name_start[0..max_name_len], 0) orelse max_name_len;
-        const name = name_start[0..name_len];
-        if (name.len == 0) break; // end of stream sentinel
+    while (dir.next()) |name| {
         if (!std.mem.endsWith(u8, name, ".zsess")) continue;
 
         var path_buf: [1024:0]u8 = undefined;
@@ -121,15 +105,15 @@ fn parseSessionFile(
     @memcpy(path_buf[0..n], path[0..n]);
     path_buf[n] = 0;
 
-    const fd = std.c.open(&path_buf, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = host_io.open(&path_buf, .{}, 0);
     if (fd < 0) return false;
-    defer _ = std.c.close(fd);
+    defer _ = host_io.close(fd);
 
     var data: std.ArrayList(u8) = empty;
     defer data.deinit(allocator);
     var read_buf: [4096]u8 = undefined;
     while (true) {
-        const nread = std.c.read(fd, &read_buf, read_buf.len);
+        const nread = host_io.read(fd, &read_buf, read_buf.len);
         if (nread <= 0) break;
         data.appendSlice(allocator, read_buf[0..@intCast(nread)]) catch return false;
     }

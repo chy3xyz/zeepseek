@@ -250,7 +250,7 @@ fn isUltraSafeShellCommand(command_raw: []const u8) bool {
 
 pub fn checkNonInteractivePermission(permission_mode: []const u8, tool_name: []const u8, args_json: []const u8) bool {
     const read_only = [_][]const u8{
-        "file_read", "glob", "grep", "git_status", "git_log", "git_diff", "web_search", "web_scrape",
+        "file_read", "glob", "grep", "git_status", "git_log", "git_diff", "web_search", "web_scrape", "toolbox",
     };
     for (read_only) |name| {
         if (std.mem.eql(u8, tool_name, name)) return true;
@@ -365,6 +365,13 @@ pub var tool_exec_bridge: ?ExecToolFn = null;
 
 /// Process-wide safety reviewer bridge (injected by `main.zig` / `cli_bridge.zig`).
 pub var reviewer_bridge: ?ReviewFn = null;
+
+/// Comma-separated JSON tool objects appended to the `tools` array (installed by
+/// `cli_bridge` for `ask` sessions only). Null leaves `TOOLS_JSON` unchanged.
+pub var extra_tools_json_items: ?[]const u8 = null;
+
+/// Extra text appended to the system prompt (e.g. the toolbox menu of skills).
+pub var system_prompt_extra: ?[]const u8 = null;
 
 /// Self-contained tool execution; every returned `output` is heap-owned by `alloc`.
 /// (Direct `@import("../tools/mod.zig")` is incompatible with standalone `-Mroot=src/cli/ask.zig`
@@ -578,7 +585,18 @@ fn buildRequestBody(alloc: std.mem.Allocator, opts: AskOptions, messages: []cons
         try body.appendSlice(alloc, msg_json);
     }
     try body.appendSlice(alloc, "],\"tools\":");
-    try body.appendSlice(alloc, TOOLS_JSON);
+    if (extra_tools_json_items) |items| {
+        if (items.len > 0 and TOOLS_JSON.len > 2) {
+            try body.appendSlice(alloc, TOOLS_JSON[0 .. TOOLS_JSON.len - 1]);
+            try body.append(alloc, ',');
+            try body.appendSlice(alloc, items);
+            try body.append(alloc, ']');
+        } else {
+            try body.appendSlice(alloc, TOOLS_JSON);
+        }
+    } else {
+        try body.appendSlice(alloc, TOOLS_JSON);
+    }
     try body.appendSlice(alloc, ",\"tool_choice\":\"auto\"}");
     return try body.toOwnedSlice(alloc);
 }
@@ -748,7 +766,11 @@ fn runLoop(alloc: std.mem.Allocator, io: std.Io, opts: AskOptions, deps: Deps, a
     const session_dir = try askSessionsDirAlloc(alloc);
     defer alloc.free(session_dir);
 
-    const sys_msg = try makeTextMessage(arena, "system", opts.system_prompt);
+    const sys_content: []const u8 = if (system_prompt_extra) |extra|
+        if (extra.len > 0) try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ opts.system_prompt, extra }) else opts.system_prompt
+    else
+        opts.system_prompt;
+    const sys_msg = try makeTextMessage(arena, "system", sys_content);
     try messages.append(arena, sys_msg);
 
     if (opts.resume_id) |resume_id| {

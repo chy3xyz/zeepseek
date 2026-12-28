@@ -11,9 +11,20 @@ const reviewer_mod = @import("utils/action_reviewer.zig");
 const config_mod = @import("utils/config.zig");
 const rules_mod = @import("utils/permission_rules.zig");
 const ask_mod = @import("cli/ask.zig");
+const mcp_manager = @import("mcp/manager.zig");
+const toolbox_catalog = @import("toolbox_catalog.zig");
+const profiles_mod = @import("agent/profiles.zig");
+const profile_runner = @import("agent/profile_runner.zig");
 
 var g_io: std.Io = undefined;
 var g_io_ready: bool = false;
+
+// Process-lifetime capability holders for `ask` sessions (freed by cleanup).
+var g_alloc: ?std.mem.Allocator = null;
+var g_mcp: ?mcp_manager.Manager = null;
+var g_catalog: ?*toolbox_catalog.Catalog = null;
+var g_extra_tools_items: ?[]u8 = null;
+var g_menu_text: ?[]u8 = null;
 
 pub fn installBridge(io: std.Io) void {
     g_io = io;
@@ -22,10 +33,108 @@ pub fn installBridge(io: std.Io) void {
     ask_mod.reviewer_bridge = reviewBridge;
 }
 
+const SUBAGENT_TOOL_SCHEMA =
+    "{\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"description\":\"Delegate a self-contained task to a subagent (optionally using a named agent profile). Returns the subagent's final report.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task instructions for the subagent\"},\"profile\":{\"type\":\"string\",\"description\":\"Optional agent profile name (e.g. reviewer). Defaults to 'main'.\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override for the subagent\"}},\"required\":[\"task\"]}}}";
+
+/// Installs toolbox (skills discovery), MCP servers (from mcp.json), and the
+/// `subagent` tool for non-interactive `ask` runs. Call AFTER `installBridge`.
+pub fn installAskCapabilities(alloc: std.mem.Allocator, io: std.Io) void {
+    installBridge(io);
+    g_alloc = alloc;
+
+    // 1. Toolbox catalog (skills from .zeepseek/.claude/.agents skill dirs + builtins).
+    const cat = alloc.create(toolbox_catalog.Catalog) catch return;
+    cat.* = toolbox_catalog.Catalog.init(alloc);
+    g_catalog = cat;
+
+    const cwd_alloc: [:0]u8 = std.process.currentPathAlloc(io, alloc) catch alloc.dupeSentinel(u8, ".", 0) catch return;
+    defer alloc.free(cwd_alloc);
+    var home: ?[]const u8 = null;
+    if (std.c.getenv("HOME")) |h| home = std.mem.span(h);
+
+    cat.loadDefaults(io, cwd_alloc, home) catch {};
+    if (cat.menuText(alloc)) |m| {
+        const prefix = "# Toolbox menu\nSkills and on-demand tools are listed below. Use the `toolbox` tool with action=\"open\" to read full skill instructions, or action=\"search\" to find capabilities.\n\n";
+        if (std.mem.concat(alloc, u8, &.{ prefix, m })) |combined| {
+            alloc.free(m);
+            g_menu_text = combined;
+        } else |_| {
+            g_menu_text = m;
+        }
+        ask_mod.system_prompt_extra = g_menu_text.?;
+    } else |_| {}
+
+    // 2. MCP servers (optional ~/.zeepseek/mcp.json + <cwd>/.zeepseek/mcp.json).
+    const mcp = mcp_manager.Manager.loadDefault(alloc, io) catch null;
+    var mcp_items: ?[]u8 = null;
+    defer if (mcp_items) |mi| alloc.free(mi);
+    if (mcp) |mgr| {
+        g_mcp = mgr;
+        const mcp_tools = mgr.toolsJson(alloc) catch null;
+        if (mcp_tools) |mt| {
+            defer alloc.free(mt);
+            const trimmed = std.mem.trim(u8, mt, " \t\r\n");
+            if (trimmed.len >= 2) {
+                const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+                if (inner.len > 0) mcp_items = alloc.dupe(u8, inner) catch null;
+            }
+        }
+        }
+
+    // 3. Combine extra tool JSON items (comma-separated) for ask.buildRequestBody.
+    const extra = std.fmt.allocPrint(alloc, "{s}{s}{s}{s}{s}", .{
+        if (mcp_items) |mi| mi else "",
+        if (mcp_items != null) "," else "",
+        toolbox_catalog.TOOLBOX_TOOL_SCHEMA,
+        ",",
+        SUBAGENT_TOOL_SCHEMA,
+    }) catch return;
+    g_extra_tools_items = extra;
+    ask_mod.extra_tools_json_items = extra;
+}
+
+pub fn cleanupAskCapabilities() void {
+    if (g_alloc) |alloc| {
+        if (g_extra_tools_items) |s| alloc.free(s);
+        if (g_menu_text) |s| alloc.free(s);
+        if (g_catalog) |cat| {
+            cat.deinit();
+            alloc.destroy(cat);
+        }
+        if (g_mcp) |*mgr| {
+            mgr.deinit();
+        }
+    }
+    g_extra_tools_items = null;
+    g_menu_text = null;
+    g_catalog = null;
+    g_mcp = null;
+    ask_mod.extra_tools_json_items = null;
+    ask_mod.system_prompt_extra = null;
+}
+
 fn execToolBridge(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, args_json: []const u8) anyerror!ask_mod.ToolExecOut {
     var threaded = std.Io.Threaded.init(alloc, .{ .argv0 = .empty, .environ = .empty });
     defer threaded.deinit();
     const io = if (g_io_ready) g_io else threaded.io();
+
+    if (std.mem.eql(u8, name, "toolbox")) {
+        return execToolboxTool(alloc, io, cwd, args_json);
+    }
+    if (std.mem.startsWith(u8, name, "mcp__")) {
+        if (g_mcp) |*mgr| {
+            var content = mgr.callTool(name, args_json) catch |err| {
+                return .{ .success = false, .output = try std.fmt.allocPrint(alloc, "MCP tool call failed: {s}", .{@errorName(err)}) };
+            };
+            defer content.deinit(alloc);
+            return .{ .success = !content.is_error, .output = try alloc.dupe(u8, content.text) };
+        }
+        return .{ .success = false, .output = try alloc.dupe(u8, "No MCP servers configured (create ~/.zeepseek/mcp.json or .zeepseek/mcp.json)") };
+    }
+    if (std.mem.eql(u8, name, "subagent")) {
+        return execSubagentTool(alloc, io, cwd, args_json);
+    }
+
     if (std.mem.eql(u8, name, "read_tool_result")) {
         const dir = try store_mod.defaultStoreDir(alloc);
         defer alloc.free(dir);
@@ -233,4 +342,97 @@ test "loadRuleSetFromFile + evaluateRuleSet enforces shell chain protection and 
 
     // Unrecognized non-chained command falls through to model review (returns false).
     try std.testing.expect(!evaluateRuleSet(&rs, "shell", "{\"command\":\"npm test\"}", &allow));
+}
+
+fn execToolboxTool(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, args_json: []const u8) anyerror!ask_mod.ToolExecOut {
+    _ = io;
+    const cat = g_catalog orelse
+        return .{ .success = false, .output = try alloc.dupe(u8, "Toolbox catalog unavailable") };
+    const res = try cat.handleToolCall(alloc, args_json);
+    switch (res) {
+        .reply => |text| {
+            defer alloc.free(text);
+            return .{ .success = true, .output = try alloc.dupe(u8, text) };
+        },
+        .run_tool => |rt| {
+            defer alloc.free(rt.name);
+            defer alloc.free(rt.args_json);
+            // Restrict `run` to read-only tools so it can never bypass write/shell
+            // permission approval; tell the model to call write tools directly.
+            const read_only = [_][]const u8{ "file_read", "glob", "grep", "git_status", "git_log", "git_diff", "web_search", "web_scrape", "read_tool_result" };
+            for (read_only) |ro| {
+                if (std.mem.eql(u8, rt.name, ro)) {
+                    return execToolBridge(alloc, cwd, rt.name, rt.args_json);
+                }
+            }
+            const msg = try std.fmt.allocPrint(alloc, "Call the `{s}` tool directly so it goes through its own permission check.", .{rt.name});
+            defer alloc.free(msg);
+            return .{ .success = false, .output = try alloc.dupe(u8, msg) };
+        },
+    }
+}
+
+fn subagentExecWrapper(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, args_json: []const u8) anyerror!profile_runner.ToolExecOut {
+    // Never let subagents recursively invoke MCP/subagent via unbridged paths;
+    // route standard tools through the shared executor (with offload).
+    const out = try execToolBridge(alloc, cwd, name, args_json);
+    return .{ .success = out.success, .output = out.output };
+}
+
+fn execSubagentTool(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, args_json: []const u8) anyerror!ask_mod.ToolExecOut {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch {
+        return .{ .success = false, .output = try alloc.dupe(u8, "Invalid arguments for subagent") };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object)
+        return .{ .success = false, .output = try alloc.dupe(u8, "subagent arguments must be an object") };
+    const obj = parsed.value.object;
+    const task_val = obj.get("task") orelse return .{ .success = false, .output = try alloc.dupe(u8, "subagent requires 'task'") };
+    if (task_val != .string or task_val.string.len == 0)
+        return .{ .success = false, .output = try alloc.dupe(u8, "subagent requires non-empty 'task'") };
+
+    const profile_name: []const u8 = if (obj.get("profile")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else "main") else "main";
+    const model: []const u8 = if (obj.get("model")) |mv| (if (mv == .string and mv.string.len > 0) mv.string else "deepseek-chat") else "deepseek-chat";
+
+    var home: ?[]const u8 = null;
+    if (std.c.getenv("HOME")) |h| home = std.mem.span(h);
+
+    var profile = profiles_mod.find(alloc, io, cwd, home, profile_name, .{}) catch |err| {
+        return .{ .success = false, .output = try std.fmt.allocPrint(alloc, "Cannot load agent profile '{s}': {s}", .{ profile_name, @errorName(err) }) };
+    };
+    defer profile.deinit(alloc);
+
+    const api_key_owned = (try resolveReviewerApiKey(alloc, io)) orelse
+        return .{ .success = false, .output = try alloc.dupe(u8, "Subagent cannot run: API key missing") };
+    defer alloc.free(api_key_owned);
+
+    var endpoint: []const u8 = "https://api.deepseek.com";
+    if (std.c.getenv("ZEEPSEEK_ENDPOINT")) |ep| endpoint = std.mem.span(ep);
+
+    var rr = profile_runner.runWithCallbacks(alloc, io, &profile, .{
+        .task = task_val.string,
+        .model = model,
+        .endpoint = endpoint,
+        .api_key = api_key_owned,
+        .parent_permission_mode = "auto",
+        .cwd = cwd,
+        .max_steps = 12,
+        .all_tools_json = ask_mod.TOOLS_JSON,
+    }, profile_runner.defaultSend, subagentExecWrapper) catch |err| {
+        return .{ .success = false, .output = try std.fmt.allocPrint(alloc, "Subagent failed: {s}", .{@errorName(err)}) };
+    };
+    defer rr.deinit(alloc);
+
+    return .{ .success = rr.success, .output = try alloc.dupe(u8, rr.output) };
+}
+
+
+test "tool schemas added by bridge are valid JSON objects" {
+    const alloc = std.testing.allocator;
+    var p1 = try std.json.parseFromSlice(std.json.Value, alloc, SUBAGENT_TOOL_SCHEMA, .{});
+    defer p1.deinit();
+    try std.testing.expect(p1.value == .object);
+    var p2 = try std.json.parseFromSlice(std.json.Value, alloc, toolbox_catalog.TOOLBOX_TOOL_SCHEMA, .{});
+    defer p2.deinit();
+    try std.testing.expect(p2.value == .object);
 }

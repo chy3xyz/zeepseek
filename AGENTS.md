@@ -276,6 +276,12 @@ These are slash commands available in the TUI input area:
 
 `src/main.zig` dispatches `zeepseek ask [flags] <prompt>` to `src/cli/ask.zig` (non-streaming chat completions with OpenAI-compatible `tools`, `tool_choice:"auto"`). `src/cli_bridge.zig` bridges tools, `read_tool_result` result offloading, and model safety review into `ask`.
 
+Additional tools wired into `ask` via `cli_bridge.installAskCapabilities` (TUI does NOT auto-spawn MCP servers on launch):
+- **`toolbox`**: skills discovered from `<cwd>` and `~` under `.zeepseek/skills`, `.claude/skills`, `.agents/skills` (plus builtin skills), with progressive disclosure (only name + summary in the cached menu appended to system prompt; full `SKILL.md` instructions fetched on demand via `toolbox` `open`/`search`). Skill frontmatter `name`/`description` parsed from standard `SKILL.md`.
+- **MCP tools (`mcp__<server>__<tool>`)**: loaded from `~/.zeepseek/mcp.json` and `<cwd>/.zeepseek/mcp.json` (Claude-Desktop `mcpServers` format with `command`/`args`/`env`, project overrides user). Each server runs as an NDJSON stdio subprocess via `src/mcp/manager.zig` + `src/mcp/stdio_transport.zig`. External tool names sanitize non-`[a-zA-Z0-9_-]` chars and map back to original MCP tool names. Failing servers are skipped and listed in `serverStatuses` without aborting startup. In `auto` mode MCP tool calls go through safety review (or allow rules).
+- **`subagent`**: delegates a task to a profile-scoped subagent via `src/agent/profile_runner.zig` (`profiles.find` looks up `~/.zeepseek/agents/<name>` then `.zeepseek/agents/<name>` then builtin `main`/`agent`). Subagent tool schemas are filtered by `profile.tools` (`*` / `!name`), permission mode is only tightened (never loosened relative to parent), prompts use `append` or `replace`, nesting is capped at 2 levels. In `auto` mode spawning a `subagent` passes through safety review.
+
+
 - Prompt from arguments (after `--` for leading dashes) or stdin when omitted.
 - Flags: `--json`, `--quiet`, `--no-save`, `--resume <id|last>`, `--model <m>`, `--endpoint <url>`, `--system <text>`, `--permission-mode ask|auto|full-access` (`--ask`/`--auto`/`--full-access`), `--no-review`, `--max-steps <n>`, `--max-tokens <n>`.
 - Exit codes: `0` success, `1` request failure / max-steps exceeded / missing API key, `2` usage error, `130`/`143` signals.

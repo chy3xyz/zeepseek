@@ -69,3 +69,6 @@ const _mcp_client = @import("mcp/client.zig");
 const _mcp_stdio_transport = @import("mcp/stdio_transport.zig");
 const _cli_ask = @import("cli/ask.zig");
 const _cli_bridge = @import("cli_bridge.zig");
+const _mcp_manager = @import("mcp/manager.zig");
+const _toolbox_catalog = @import("toolbox_catalog.zig");
+const _profile_runner = @import("agent/profile_runner.zig");

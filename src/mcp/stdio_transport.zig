@@ -1,6 +1,7 @@
 //! MCP stdio transport — child-process NDJSON over stdin/stdout pipes.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mcp = @import("client.zig");
 
 pub const StdioTransport = struct {
@@ -11,8 +12,34 @@ pub const StdioTransport = struct {
     eof: bool = false,
 
     pub fn spawn(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !StdioTransport {
+        return spawnWithEnv(alloc, io, argv, null);
+    }
+
+    pub fn spawnWithEnv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8, env_map: ?*const std.process.Environ.Map) !StdioTransport {
+        if (env_map) |extra| {
+            var merged = try inheritedEnvMap(alloc);
+            defer merged.deinit();
+            try merged.putAll(extra);
+            return spawnInternal(alloc, io, argv, &merged);
+        }
+        return spawnInternal(alloc, io, argv, null);
+    }
+
+    fn inheritedEnvMap(alloc: std.mem.Allocator) !std.process.Environ.Map {
+        if (comptime builtin.os.tag == .windows) {
+            return std.process.Environ.createMap(.{ .block = .global }, alloc);
+        }
+        var n: usize = 0;
+        while (std.c.environ[n] != null) : (n += 1) {}
+        const raw: [:null]?[*:0]u8 = std.c.environ[0..n :null];
+        const slice: [:null]const ?[*:0]const u8 = raw;
+        return std.process.Environ.createMap(.{ .block = .{ .slice = slice } }, alloc);
+    }
+
+    fn spawnInternal(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8, environ_map: ?*const std.process.Environ.Map) !StdioTransport {
         var child = try std.process.spawn(io, .{
             .argv = argv,
+            .environ_map = environ_map,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -247,4 +274,27 @@ test "StdioTransport partial lines, CRLF stripping, and EOF" {
 
     const l3 = try tr.read_line_fn(tr.ctx, alloc, 2000);
     try std.testing.expect(l3 == null);
+}
+
+test "StdioTransport spawnWithEnv merges overrides on top of inherited environment" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{ .argv0 = .empty, .environ = .empty });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var extra = std.process.Environ.Map.init(alloc);
+    defer extra.deinit();
+    try extra.put("ZEEPSEEK_MCP_TEST_VAR", "override-value");
+
+    var t = try StdioTransport.spawnWithEnv(alloc, io, &.{ "/bin/sh", "-c", "printf '%s|%s\\n' \"$ZEEPSEEK_MCP_TEST_VAR\" \"$PATH\"" }, &extra);
+    defer t.deinit();
+
+    const tr = t.transport();
+    const line = (try tr.read_line_fn(tr.ctx, alloc, 2000)).?;
+    defer alloc.free(line);
+
+    var parts = std.mem.splitScalar(u8, line, '|');
+    try std.testing.expectEqualStrings("override-value", parts.next().?);
+    const path_val = parts.next() orelse "";
+    try std.testing.expect(path_val.len > 0);
 }

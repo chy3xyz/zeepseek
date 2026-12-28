@@ -42,3 +42,13 @@ Permissions in `ask`:
 
 - Zeepseek loads `~/.zeepseek/AGENTS.md` and workspace `AGENTS.md` files automatically. Nested subdirectory `AGENTS.md` files load once when a file tool first touches that directory.
 - Tool outputs larger than 8 KiB are stored in `~/.zeepseek/tool_results/` with a preview and id; retrieve or search them via `read_tool_result`.
+
+## Skills (`toolbox`), MCP, and subagents in `ask`
+
+- **Skills (progressive disclosure)**: skills in `.zeepseek/skills`, `.claude/skills`, and `.agents/skills` (workspace or home) plus built-ins are listed by name and summary in a `toolbox` menu appended to the system prompt. The model fetches full `SKILL.md` instructions only when it needs them via the `toolbox` tool.
+- **MCP servers**: configure servers in `~/.zeepseek/mcp.json` or `.zeepseek/mcp.json` using the standard format:
+  ```json
+  { "mcpServers": { "math": { "command": "python3", "args": ["-u", "server.py"], "env": {} } } }
+  ```
+  In `zeepseek ask`, their tools appear as `mcp__<server>__<tool>` (calls in `auto` mode pass safety review or permission rules).
+- **Subagents**: `ask` exposes a `subagent` tool that runs a bounded subagent loop with a profile from `~/.zeepseek/agents/<name>/` (`profile.json` + `prompt.md`) or `.zeepseek/agents/<name>/`. Profiles restrict tools (`tools`, `*`, `!name`), tighten permission mode, and append or replace the system prompt.

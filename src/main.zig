@@ -16,11 +16,13 @@ const cli_bridge = @import("cli_bridge.zig");
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 2 and std.mem.eql(u8, args[1], "ask")) {
-        cli_bridge.installBridge(init.io);
+        cli_bridge.installAskCapabilities(init.gpa, init.io);
         const code = ask_cli.run(init.gpa, init.io, args[2..]) catch |err| {
             std.debug.print("error: ask failed: {s}\n", .{@errorName(err)});
+            cli_bridge.cleanupAskCapabilities();
             std.process.exit(1);
         };
+        cli_bridge.cleanupAskCapabilities();
         std.process.exit(code);
     }
     if (try servePort(init)) |port| {

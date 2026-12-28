@@ -68,7 +68,11 @@ Permissions in `ask`:
 
 Zeepseek includes a deterministic workflow engine (`src/swarm/engine.zig`) for running parallel specialist agents plus a synthesis step, inspired by SwarmFlow:
 
-- In chat, ask for a workflow or use `/swarm` to see built-in templates: `code-review`, `research`, `module-audit`, `feature-design`, `quick-scan`. Run one directly with e.g. `/swarm code-review src/cli` or ask in natural language (the model calls the `swarm` tool).
-- Custom plans are JSON with `steps` of kind `"parallel"` or `"agent"`. Use `{{results}}` in an agent prompt to include the previous step's outputs.
+- In chat, ask for a workflow or use `/swarm` to see built-in templates: `code-review`, `research`, `module-audit`, `feature-design`, `quick-scan`, `batch-audit` (comma-separated file list), and `verified-design` (multi-turn drafting + reviewer quality gate). Run one directly with e.g. `/swarm code-review src/cli` or ask in natural language (the model calls the `swarm` tool).
+- Custom plans are JSON with `steps` of five kinds:
+  - `"agent"` (`session` label enables multi-turn memory across steps) and `"parallel"` fan-out.
+  - `"pipeline"` runs each item through ordered `stages` without a cross-item barrier (`{{item}}` = current item, `{{prev}}` = previous stage output).
+  - `"verify"` runs parallel reviewers on `{{target}}` (expecting `VERDICT: PASS` / `VERDICT: FAIL`) and automatically revises via feedback up to `max_rework` rounds.
+  - `"human"` pauses for your input in the interactive shell (answers are journaled for resume; non-interactive `ask` fails that step cleanly with guidance).
 - **Resumable**: every step's result is written to `~/.zeepseek/swarm_runs/<run_id>/journal.jsonl`. Re-running with `run_id` (or `resume: true`) replays completed unchanged nodes from disk without calling the model.
 - **Token budgets**: set `budget_tokens` to cap a run's token spend (tracked alongside session budgets). Runs that hit budget return the cause and `run_id` so you can resume later.

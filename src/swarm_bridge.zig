@@ -11,9 +11,48 @@ const ask_mod = @import("cli/ask.zig");
 const cli_bridge = @import("cli_bridge.zig");
 
 pub const SWARM_TOOL_SCHEMA =
-    "{\"type\": \"function\", \"function\": {\"name\": \"swarm\", \"description\": \"Run a deterministic multi-agent workflow (parallel agents + synthesis). Use 'template' with vars for built-in proven flows, or 'plan' for a custom JSON workflow. Completed nodes are journaled — pass run_id from an interrupted run to resume without re-running finished steps.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"template\": {\"type\": \"string\", \"enum\": [\"code-review\", \"research\", \"module-audit\", \"feature-design\", \"quick-scan\"], \"description\": \"Built-in workflow template name\"}, \"vars\": {\"type\": \"object\", \"description\": \"Template variables (e.g. scope, topic, language, extra_focus, max_items)\"}, \"plan\": {\"type\": \"object\", \"description\": \"Custom workflow JSON: {name, budget_tokens, max_concurrency, steps:[{kind:'parallel'|'agent', ...}]}\"}, \"budget_tokens\": {\"type\": \"integer\", \"description\": \"Workflow token budget cap\"}, \"run_id\": {\"type\": \"string\", \"description\": \"Run ID to resume from journal (or resume=true to use latest run)\"}, \"resume\": {\"type\": \"boolean\", \"description\": \"Resume from an existing run journal (pass run_id or omit to resume most recent run)\"}}}}}";
+    "{\"type\":\"function\",\"function\":{\"name\":\"swarm\",\"description\":\"Run a deterministic multi-agent workflow (paralle" ++
+    "l agents, pipelines, quality-gate verify loops, multi-turn agent sessions, and optional human-in-the-loop step" ++
+    "s). Use 'template' with vars for built-in proven flows, or 'plan' for a custom JSON workflow. Completed nodes " ++
+    "are journaled \\u2014 pass run_id from an interrupted run to resume without re-running finished steps.\",\"parame" ++
+    "ters\":{\"type\":\"object\",\"properties\":{\"template\":{\"type\":\"string\",\"enum\":[\"code-review\",\"research\",\"module-audi" ++
+    "t\",\"feature-design\",\"quick-scan\",\"batch-audit\",\"verified-design\"],\"description\":\"Built-in workflow template na" ++
+    "me\"},\"vars\":{\"type\":\"object\",\"description\":\"Template variables (e.g. scope, topic, language, extra_focus, max_" ++
+    "items; batch-audit takes comma-separated scope)\"},\"plan\":{\"type\":\"object\",\"description\":\"Custom workflow JSON:" ++
+    " {name, budget_tokens, max_concurrency, steps:[...]}. Step kinds: agent {kind,id,title?,prompt,session?}; para" ++
+    "llel {kind,title,tasks:[{id,prompt,model?,session?}],compact?}; pipeline {kind,title,items:[str],stages:[{id,p" ++
+    "rompt}],compact?} (no barrier between items; {{item}}=item, {{prev}}=prior stage output, first stage {{prev}}=" ++
+    "prior step output); verify {kind,title,prompt(rubric),target?,reviewers:[{id,prompt}],threshold?(0..1,default " ++
+    "1),max_rework?(0..5,default 2),strict?,revise_prompt?} (reviewers see {{target}} draft and must end with 'VERD" ++
+    "ICT: PASS' or 'VERDICT: FAIL'; revise_prompt uses {{goal}},{{draft}},{{feedback}}); human {kind,id,prompt,titl" ++
+    "e?} (interactive user input; only in interactive shell, supports {{prev}}). Prompts support {{prev}} and {{res" ++
+    "ults}} for prior step output.\"},\"budget_tokens\":{\"type\":\"integer\",\"description\":\"Workflow token budget cap\"},\"" ++
+    "run_id\":{\"type\":\"string\",\"description\":\"Run ID to resume from journal (or resume=true to use latest run)\"},\"re" ++
+    "sume\":{\"type\":\"boolean\",\"description\":\"Resume from an existing run journal (pass run_id or omit to resume most" ++
+    " recent run)\"}}}}}";
 
 var g_swarm_perm_mode: []const u8 = "auto";
+
+pub const HumanPromptFn = *const fn (alloc: std.mem.Allocator, io: std.Io, question: []const u8) anyerror!?[]u8;
+var g_human_prompt_fn: ?HumanPromptFn = null;
+
+pub fn setHumanPromptFn(f: ?HumanPromptFn) void {
+    g_human_prompt_fn = f;
+}
+
+const HumanBridgeCtx = struct {
+    io: std.Io,
+    fn_ptr: HumanPromptFn,
+};
+
+var g_human_mutex: std.Io.Mutex = .init;
+
+fn humanBridge(ctx_ptr: ?*anyopaque, question: []const u8, alloc: std.mem.Allocator) anyerror!?[]u8 {
+    const hctx: *HumanBridgeCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    g_human_mutex.lockUncancelable(hctx.io);
+    defer g_human_mutex.unlock(hctx.io);
+    return hctx.fn_ptr(alloc, hctx.io, question);
+}
 
 pub fn setPermissionMode(mode: []const u8) void {
     g_swarm_perm_mode = mode;
@@ -49,6 +88,7 @@ fn runWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: engine.TaskSp
 
     var rr = try runner.runWithCallbacks(alloc, io, &profile, .{
         .task = task.prompt,
+        .history_in = task.history,
         .model = model,
         .endpoint = wctx.endpoint,
         .api_key = wctx.api_key,
@@ -60,11 +100,15 @@ fn runWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: engine.TaskSp
     }, runner.defaultSend, subagentToolExec);
     defer rr.deinit(alloc);
 
+    const hist_out = rr.history;
+    rr.history = null; // transfer ownership to TaskOutcome
+
     return .{
         .success = rr.success,
         .output = try alloc.dupe(u8, rr.output),
         .input_tokens = rr.input_tokens,
         .output_tokens = rr.output_tokens,
+        .history = hist_out,
     };
 }
 
@@ -132,7 +176,7 @@ pub fn executeSwarmTool(alloc: std.mem.Allocator, io: std.Io, args_json: []const
             return std.fmt.allocPrint(alloc, "Template '{s}' could not be built ({s}). Required/optional variables: {s}. Please supply the missing variable(s) in 'vars' and retry.", .{ tname, @errorName(err), meta.description });
         };
     } else {
-        return alloc.dupe(u8, "swarm requires either 'template' (with 'vars') or 'plan'. Use templates like 'code-review', 'research', 'module-audit', 'feature-design', 'quick-scan', or pass a custom plan JSON with 'steps'.");
+        return alloc.dupe(u8, "swarm requires either 'template' (with 'vars') or 'plan'. Use templates like 'code-review', 'research', 'module-audit', 'feature-design', 'quick-scan', 'batch-audit', 'verified-design', or pass a custom plan JSON with 'steps' (kinds: agent, parallel, pipeline, verify, human).");
     }
     defer alloc.free(plan_json);
 
@@ -185,6 +229,9 @@ pub fn executeSwarmTool(alloc: std.mem.Allocator, io: std.Io, args_json: []const
     defer alloc.destroy(progress_ctx_ptr);
     progress_ctx_ptr.* = .{ .wctx = &wctx, .started_ns = started_ns };
 
+    var hctx = HumanBridgeCtx{ .io = io, .fn_ptr = g_human_prompt_fn orelse undefined };
+    const has_human = g_human_prompt_fn != null;
+
     var summary = try engine.runWorkflow(alloc, io, plan_json, .{
         .state_dir = state_dir,
         .run_id = if (run_id_opt) |r| r else null,
@@ -192,6 +239,8 @@ pub fn executeSwarmTool(alloc: std.mem.Allocator, io: std.Io, args_json: []const
         .stop_flag = null,
         .on_progress = swarmProgressCallback,
         .progress_ctx = progress_ctx_ptr,
+        .human_handler = if (has_human) humanBridge else null,
+        .human_ctx = &hctx,
     }, .{
         .worker_fn = runWorker,
         .worker_ctx = &wctx,
@@ -276,4 +325,44 @@ test "executeSwarmTool without template or plan explains usage without running w
     defer alloc.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "template") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "plan") != null);
+}
+
+test "all built-in templates build plans that engine.runWorkflow executes end-to-end" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir: [:0]u8 = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+
+    const MockW = struct {
+        fn run(_: ?*anyopaque, a: std.mem.Allocator, task: engine.TaskSpec) anyerror!engine.TaskOutcome {
+            const out = if (std.mem.indexOf(u8, task.prompt, "VERDICT: PASS") != null)
+                try a.dupe(u8, "ok\nVERDICT: PASS")
+            else
+                try std.fmt.allocPrint(a, "mock out for {s}", .{task.id});
+            return .{ .success = true, .output = out, .input_tokens = 5, .output_tokens = 5 };
+        }
+    };
+
+    const Case = struct { name: []const u8, vars: []const templates.TemplateVar };
+    const cases = [_]Case{
+        .{ .name = "code-review", .vars = &.{.{ .key = "scope", .value = "src/cli" }} },
+        .{ .name = "research", .vars = &.{.{ .key = "topic", .value = "SSE" }} },
+        .{ .name = "module-audit", .vars = &.{.{ .key = "scope", .value = "src/net" }} },
+        .{ .name = "feature-design", .vars = &.{.{ .key = "topic", .value = "plugin" }} },
+        .{ .name = "quick-scan", .vars = &.{.{ .key = "scope", .value = "src/utils" }} },
+        .{ .name = "batch-audit", .vars = &.{.{ .key = "scope", .value = "src/a.zig, src/b.zig, src/c.zig" }} },
+        .{ .name = "verified-design", .vars = &.{.{ .key = "topic", .value = "cache" }} },
+    };
+
+    for (cases) |c| {
+        const pj = try templates.buildPlanJson(alloc, c.name, c.vars);
+        defer alloc.free(pj);
+        var summary = try engine.runWorkflow(alloc, io, pj, .{ .state_dir = dir, .run_id = null }, .{ .worker_fn = MockW.run });
+        defer summary.deinit(alloc);
+        try std.testing.expect(summary.success);
+        try std.testing.expect(summary.final_output.len > 0);
+        try std.testing.expectEqual(summary.steps_total, summary.steps_completed);
+    }
 }

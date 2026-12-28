@@ -517,6 +517,7 @@ fn shellSwarmBridge(alloc: std.mem.Allocator, io: std.Io, args: []const u8, perm
 }
 
 pub fn makeShellHooks(tools_json: ?[]const u8) shell_mod.Hooks {
+    swarm_bridge.setHumanPromptFn(shell_mod.interactiveHumanPrompt);
     return .{
         .exec_tool_fn = execToolBridge,
         .review_fn = reviewBridge,

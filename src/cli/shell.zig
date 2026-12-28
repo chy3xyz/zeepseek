@@ -408,6 +408,8 @@ pub const Shell = struct {
     usage_out: ?u64 = null,
     last_reply: ?[]u8 = null,
     session_allowed: std.ArrayList([]u8) = .empty, // session-scoped auto-allowed tool names
+    queued_keys: std.ArrayList(le.Key) = .empty, // type-ahead keys captured during streaming
+    queued_key_idx: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, hooks: Hooks, opts: struct {
         model: []const u8 = "deepseek-chat",
@@ -477,6 +479,7 @@ pub const Shell = struct {
         self.messages.deinit(self.alloc);
         for (self.session_allowed.items) |s| self.alloc.free(s);
         self.session_allowed.deinit(self.alloc);
+        self.queued_keys.deinit(self.alloc);
         self.alloc.free(self.cwd);
             if (self.home) |h| self.alloc.free(h);
         self.alloc.free(self.model);
@@ -679,7 +682,17 @@ pub const Shell = struct {
             defer self.alloc.free(rendered);
             writeRaw(rendered);
 
-            const maybe_key = le.readKeyPosix(25) catch null;
+            var maybe_key: ?le.Key = null;
+            if (self.queued_key_idx < self.queued_keys.items.len) {
+                maybe_key = self.queued_keys.items[self.queued_key_idx];
+                self.queued_key_idx += 1;
+                if (self.queued_key_idx >= self.queued_keys.items.len) {
+                    self.queued_keys.clearRetainingCapacity();
+                    self.queued_key_idx = 0;
+                }
+            } else {
+                maybe_key = le.readKeyPosix(25) catch null;
+            }
             const key = maybe_key orelse {
                 // If Ctrl+C idle or editor untouched, EOF detection is handled by raw read timeout
                 continue;
@@ -930,8 +943,10 @@ pub const Shell = struct {
                     writeRaw("  research <主题>                       多角度并行调研 + 综合报告\n");
                     writeRaw("  module-audit <模块/目录>              内存/并发/错误处理/测试四线并行审计\n");
                     writeRaw("  feature-design <功能主题>             架构与风险双方案并行设计\n");
-                    writeRaw("  quick-scan <目录范围>                 快速只读检查（3 路并行）\n\n");
-                    writeRaw("用法：/swarm code-review src/cli\n也可以直接用自然语言让我调用 swarm 工具（支持自定义并行计划与 run_id 断点续跑）。\n\n");
+                    writeRaw("  quick-scan <目录范围>                 快速只读检查（3 路并行）\n");
+                    writeRaw("  batch-audit <文件1,文件2,...>         pipeline 无屏障逐文件两阶段审计 + 汇总\n");
+                    writeRaw("  verified-design <功能主题>             多轮会话起草 + 3 评审质量门禁自动返工\n\n");
+                    writeRaw("用法：/swarm code-review src/cli\n也可以直接用自然语言让我调用 swarm 工具（支持自定义 parallel/pipeline/verify/human 计划与 run_id 断点续跑）。\n\n");
                     return false;
                 }
                 // Split template name and rest as scope/topic argument
@@ -1155,7 +1170,13 @@ pub const Shell = struct {
                                 unlockOut();
                             }
                         },
-                        else => {},
+                        else => {
+                            // Preserve type-ahead input for the next prompt instead of swallowing it.
+                            const pending_count = self.queued_keys.items.len - self.queued_key_idx;
+                            if (pending_count < 512) {
+                                self.queued_keys.append(self.alloc, k) catch {};
+                            }
+                        },
                     }
                 }
             }
@@ -1521,4 +1542,57 @@ test "utf8Trunc never splits codepoints" {
 
 test "std.testing.refAllDecls compiles all shell declarations" {
     std.testing.refAllDecls(@This());
+}
+
+
+/// Interactive line reader used by Swarm `human` steps in the inline shell.
+/// Reads raw-mode keys on stdin until Enter (returns allocated text) or Esc/Ctrl+C/EOF (null).
+pub fn interactiveHumanPrompt(alloc: std.mem.Allocator, io: std.Io, question: []const u8) anyerror!?[]u8 {
+    const out = std.Io.File.stdout();
+    out.writeStreamingAll(io, "\n\x1b[33m? [Swarm 人工介入]\x1b[0m\n") catch {};
+    out.writeStreamingAll(io, question) catch {};
+    out.writeStreamingAll(io, "\n\x1b[90m（输入后回车提交；Esc / Ctrl+C 取消）\x1b[0m\n") catch {};
+
+    const prompt_str = "\x1b[36mhuman › \x1b[0m";
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    out.writeStreamingAll(io, prompt_str) catch {};
+    while (true) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
+        const nready = std.posix.poll(&pfd, 500) catch continue;
+        if (nready == 0) continue;
+        if ((pfd[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) == 0) continue;
+        const kopt = le.readKeyPosix(200) catch null;
+        const k = kopt orelse return null; // EOF on stdin
+        switch (k) {
+            .enter => {
+                out.writeStreamingAll(io, "\r\n") catch {};
+                return try alloc.dupe(u8, buf.items);
+            },
+            .esc, .ctrl_c => {
+                out.writeStreamingAll(io, "\r\n\x1b[33m（已取消本次人工输入）\x1b[0m\n") catch {};
+                return null;
+            },
+            .backspace => {
+                if (buf.items.len > 0) {
+                    var n = buf.items.len - 1;
+                    while (n > 0 and (buf.items[n] & 0xC0) == 0x80) n -= 1;
+                    buf.shrinkRetainingCapacity(n);
+                }
+            },
+            .ctrl_u => buf.clearRetainingCapacity(),
+            .byte => |b| {
+                if (b == 0x03) {
+                    out.writeStreamingAll(io, "\r\n\x1b[33m（已取消本次人工输入）\x1b[0m\n") catch {};
+                    return null;
+                }
+                if (b >= 0x20 or b == '\t') try buf.append(alloc, b);
+            },
+            else => {},
+        }
+        out.writeStreamingAll(io, "\r\x1b[K") catch {};
+        out.writeStreamingAll(io, prompt_str) catch {};
+        out.writeStreamingAll(io, buf.items) catch {};
+    }
 }

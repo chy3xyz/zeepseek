@@ -32,6 +32,7 @@ pub const RunOptions = struct {
     parent_depth: usize = 0,
     max_steps: usize = 12,
     all_tools_json: []const u8 = "[]",
+    history_in: ?[]const u8 = null,
 };
 
 pub const RunResult = struct {
@@ -41,10 +42,13 @@ pub const RunResult = struct {
     tool_calls: usize,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    /// Non-system message array JSON after a successful run; null on failure. Owned by `alloc`.
+    history: ?[]u8 = null,
 
     pub fn deinit(self: *RunResult, alloc: std.mem.Allocator) void {
         alloc.free(self.output);
-        self.* = .{ .success = false, .output = &.{}, .steps = 0, .tool_calls = 0, .input_tokens = 0, .output_tokens = 0 };
+        if (self.history) |h| alloc.free(h);
+        self.* = .{ .success = false, .output = &.{}, .steps = 0, .tool_calls = 0, .input_tokens = 0, .output_tokens = 0, .history = null };
     }
 };
 
@@ -188,10 +192,14 @@ pub fn buildRequestBody(alloc: std.mem.Allocator, model: []const u8, messages_js
 }
 
 fn buildMessagesArrayJson(alloc: std.mem.Allocator, messages: *const std.ArrayList([]const u8)) ![]u8 {
+    return buildHistoryArrayJson(alloc, messages.items);
+}
+
+fn buildHistoryArrayJson(alloc: std.mem.Allocator, messages: []const []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.append(alloc, '[');
-    for (messages.items, 0..) |m, i| {
+    for (messages, 0..) |m, i| {
         if (i != 0) try out.append(alloc, ',');
         try out.appendSlice(alloc, m);
     }
@@ -270,6 +278,35 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
 
     var messages: std.ArrayList([]const u8) = .empty;
     try messages.append(arena, try buildMessageJson(arena, "system", system_prompt));
+    if (opts.history_in) |hist_in| {
+        const parsed_hist = std.json.parseFromSlice(std.json.Value, arena, hist_in, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .success = false,
+                .output = try alloc.dupe(u8, "Invalid history_in JSON: expected an array of chat messages"),
+                .steps = 0,
+                .tool_calls = 0,
+                .history = null,
+            },
+        };
+        defer parsed_hist.deinit();
+        if (parsed_hist.value != .array) {
+            return .{
+                .success = false,
+                .output = try alloc.dupe(u8, "Invalid history_in JSON: expected an array of chat messages"),
+                .steps = 0,
+                .tool_calls = 0,
+                .history = null,
+            };
+        }
+        for (parsed_hist.value.array.items) |item| {
+            if (item != .object) continue;
+            if (item.object.get("role")) |role_val| {
+                if (role_val == .string and std.mem.eql(u8, role_val.string, "system")) continue;
+            }
+            try messages.append(arena, try std.json.Stringify.valueAlloc(arena, item, .{}));
+        }
+    }
     try messages.append(arena, try buildMessageJson(arena, "user", opts.task));
 
     var steps: usize = 0;
@@ -404,11 +441,16 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
 
         if (content) |text| {
             if (text.len > 0) {
+                try messages.append(arena, try buildMessageJson(arena, "assistant", text));
+                const out_copy = try alloc.dupe(u8, text);
+                errdefer alloc.free(out_copy);
+                const hist_copy = try buildHistoryArrayJson(alloc, messages.items[1..]);
                 return .{
                     .success = true,
-                    .output = try alloc.dupe(u8, text),
+                    .output = out_copy,
                     .steps = steps,
                     .tool_calls = tool_count, .input_tokens = in_tok, .output_tokens = out_tok,
+                    .history = hist_copy,
                 };
             }
         }
@@ -840,4 +882,99 @@ test "completionsUrl and buildRequestBody escaping helpers" {
     const body = try buildRequestBody(alloc, "model\"x", "[]", "[]");
     defer alloc.free(body);
     try std.testing.expectEqualStrings("{\"model\":\"model\\\"x\",\"stream\":false,\"max_tokens\":4096,\"messages\":[],\"tools\":[],\"tool_choice\":\"auto\"}", body);
+}
+
+test "runWithCallbacks reuses prior history with one system prompt before new user message" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    mock_harness = .{};
+    defer mock_harness.deinit(alloc);
+
+    try mock_harness.responses.append(alloc, textResp("answer-one"));
+    try mock_harness.responses.append(alloc, textResp("answer-two"));
+
+    var p = makeTestProfile(null);
+    var res1 = try runWithCallbacks(alloc, io, &p, .{ .task = "question-one", .api_key = "k" }, mockSend, mockExec);
+    defer res1.deinit(alloc);
+    try std.testing.expect(res1.success);
+    try std.testing.expectEqualStrings("answer-one", res1.output);
+    const hist1 = res1.history orelse return error.MissingHistory;
+
+    var res2 = try runWithCallbacks(alloc, io, &p, .{
+        .task = "question-two",
+        .api_key = "k",
+        .history_in = hist1,
+    }, mockSend, mockExec);
+    defer res2.deinit(alloc);
+    try std.testing.expect(res2.success);
+    try std.testing.expect(res2.history != null);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, mock_harness.bodies.items[1], .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+
+    var sys_count: usize = 0;
+    for (msgs) |m| {
+        if (std.mem.eql(u8, m.object.get("role").?.string, "system")) sys_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), sys_count);
+    try std.testing.expectEqualStrings("system", msgs[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("user", msgs[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("question-one", msgs[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("assistant", msgs[2].object.get("role").?.string);
+    try std.testing.expectEqualStrings("answer-one", msgs[2].object.get("content").?.string);
+    try std.testing.expectEqualStrings("user", msgs[3].object.get("role").?.string);
+    try std.testing.expectEqualStrings("question-two", msgs[3].object.get("content").?.string);
+}
+
+test "runWithCallbacks filters embedded system role from history_in" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    mock_harness = .{};
+    defer mock_harness.deinit(alloc);
+
+    try mock_harness.responses.append(alloc, textResp("ok"));
+
+    var p = makeTestProfile(null);
+    var res = try runWithCallbacks(alloc, io, &p, .{
+        .task = "new-task",
+        .api_key = "k",
+        .base_system_prompt = "Real system",
+        .history_in = "[{\"role\":\"system\",\"content\":\"injected\"},{\"role\":\"user\",\"content\":\"prior\"}]",
+    }, mockSend, mockExec);
+    defer res.deinit(alloc);
+    try std.testing.expect(res.success);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, mock_harness.bodies.items[0], .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), msgs.len);
+    var sys_count: usize = 0;
+    for (msgs) |m| {
+        if (std.mem.eql(u8, m.object.get("role").?.string, "system")) sys_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), sys_count);
+    try std.testing.expectEqualStrings("Real system", msgs[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("prior", msgs[1].object.get("content").?.string);
+}
+
+test "runWithCallbacks invalid history_in returns failure cleanly" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    mock_harness = .{};
+    defer mock_harness.deinit(alloc);
+
+    var p = makeTestProfile(null);
+    var res = try runWithCallbacks(alloc, io, &p, .{
+        .task = "new-task",
+        .api_key = "k",
+        .history_in = "{bad",
+    }, mockSend, mockExec);
+    defer res.deinit(alloc);
+
+    try std.testing.expect(!res.success);
+    try std.testing.expect(res.history == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "history_in") != null);
+    try std.testing.expectEqual(@as(usize, 0), mock_harness.bodies.items.len);
 }

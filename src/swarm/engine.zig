@@ -1,8 +1,17 @@
-//! Deterministic multi-agent workflow engine (SwarmFlow-style).
+//! Deterministic multi-agent workflow engine (SwarmFlow / jiuwenswarm inspired).
 //!
+//! Step kinds:
+//! - `agent`: single agent call; optional `session` reuses multi-turn history across calls.
+//! - `parallel`: bounded parallel fan-out with failure isolation inside the step.
+//! - `pipeline`: item-major fan-out — each item independently flows through all stages
+//!   without a barrier between stages.
+//! - `verify`: parallel multi-reviewer quality gate with verdict aggregation and bounded
+//!   rework via a reviser agent. Reviewer errors or missing verdicts never count as PASS.
+//! - `human`: interactive human-in-the-loop input node (journaled for resume).
+//!
+//! Cross-cutting guarantees:
 //! - Fail-fast strict plan validation before any model call.
 //! - Deterministic structural `node_key` + input/model signature journal replay cache.
-//! - Bounded parallel fan-out with failure isolation inside parallel steps.
 //! - Two-level token budgets (session first, then workflow) and global stop flag.
 //!
 //! Token accounting:
@@ -23,6 +32,10 @@ pub const TaskSpec = struct {
     model: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     phase: []const u8,
+    session: ?[]const u8 = null,
+    /// Borrowed JSON array of prior non-system chat messages (for `session` calls).
+    /// Valid only for the duration of the `worker_fn` call.
+    history: ?[]const u8 = null,
 };
 
 pub const TaskOutcome = struct {
@@ -30,14 +43,21 @@ pub const TaskOutcome = struct {
     output: []u8,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    /// Owned JSON array of non-system messages after this turn (for `session` calls).
+    history: ?[]u8 = null,
 
     pub fn deinit(self: *TaskOutcome, alloc: std.mem.Allocator) void {
         alloc.free(self.output);
+        if (self.history) |h| alloc.free(h);
         self.* = undefined;
     }
 };
 
 pub const WorkerFn = *const fn (ctx: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome;
+
+/// Interactive human prompt handler. Returns an allocated answer (freed by engine
+/// via `alloc`), or `null` when cancelled / unavailable in this environment.
+pub const HumanHandler = *const fn (ctx: ?*anyopaque, question: []const u8, alloc: std.mem.Allocator) anyerror!?[]u8;
 
 pub const Deps = struct {
     worker_fn: WorkerFn,
@@ -53,6 +73,8 @@ pub const RunOptions = struct {
     default_model: []const u8 = "deepseek-chat",
     on_progress: ?ProgressFn = null,
     progress_ctx: ?*anyopaque = null,
+    human_handler: ?HumanHandler = null,
+    human_ctx: ?*anyopaque = null,
 };
 
 pub const RunSummary = struct {
@@ -77,23 +99,36 @@ pub const RunSummary = struct {
 pub const _MAX_FANOUT: usize = 32;
 const _MAX_CONCURRENCY: usize = 16;
 const DEFAULT_CONCURRENCY: usize = 4;
+const MAX_STAGES: usize = 8;
+const MAX_REVIEWERS: usize = 16;
+const MAX_REWORK_LIMIT: usize = 5;
 
 const PLAN_FORMAT_HINT =
     \\Expected plan JSON:
     \\{"name":"...","budget_tokens":200000,"max_concurrency":4,"steps":[
-    \\  {"kind":"parallel","title":"scan","compact":true,"tasks":[{"id":"a","prompt":"..."}]},
+    \\  {"kind":"parallel","title":"scan","compact":true,"tasks":[{"id":"a","prompt":"...","session":"optional"}]},
+    \\  {"kind":"pipeline","title":"pipe","items":["x","y"],"stages":[{"id":"s1","prompt":"Analyze {{item}}"}]},
+    \\  {"kind":"verify","title":"gate","prompt":"Quality rubric","reviewers":[{"id":"r1","prompt":"Review {{target}} and end with VERDICT: PASS or VERDICT: FAIL"}],"threshold":1.0,"max_rework":2},
+    \\  {"kind":"human","id":"ok","prompt":"Approve?\n{{prev}}"},
     \\  {"kind":"agent","id":"sum","title":"summarize","prompt":"Summarize:\n{{results}}"}
     \\]}
-    \\Notes: step kinds are "agent" or "parallel"; tasks per parallel step: 1..32; max_concurrency: 1..16.
+    \\Notes: step kinds: agent, parallel, pipeline, verify, human. parallel tasks 1..32; pipeline items 1..32 & stages 1..8; verify reviewers 1..16; max_concurrency 1..16.
 ;
 
-const StepKind = enum { agent, parallel };
+const StepKind = enum { agent, parallel, pipeline, verify, human };
 
 const TaskDef = struct {
     id: []const u8,
     prompt: []const u8,
     model: ?[]const u8 = null,
     profile: ?[]const u8 = null,
+    session: ?[]const u8 = null,
+};
+
+const StageDef = struct {
+    id: []const u8,
+    prompt: []const u8,
+    model: ?[]const u8 = null,
 };
 
 const StepDef = struct {
@@ -104,6 +139,22 @@ const StepDef = struct {
     profile: ?[]const u8 = null,
     compact: bool = true,
     tasks: []TaskDef,
+    prompt: ?[]const u8 = null,
+    items: [][]const u8,
+    stages: []StageDef,
+    target: ?[]const u8 = null,
+    reviewers: []TaskDef,
+    threshold: f64 = 1.0,
+    max_rework: usize = 2,
+    strict: bool = false,
+    revise_prompt: ?[]const u8 = null,
+
+    fn freeOwned(self: *const StepDef, alloc: std.mem.Allocator) void {
+        alloc.free(self.tasks);
+        alloc.free(self.items);
+        alloc.free(self.stages);
+        alloc.free(self.reviewers);
+    }
 };
 
 const ParsedPlan = struct {
@@ -267,7 +318,7 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
     var initialized: usize = 0;
     var plan_ok = false;
     defer if (!plan_ok) {
-        for (steps[0..initialized]) |st| alloc.free(st.tasks);
+        for (steps[0..initialized]) |*st| st.freeOwned(alloc);
         alloc.free(steps);
     };
 
@@ -278,19 +329,25 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
         }
         const sobj = sv.object;
         const kind_v = sobj.get("kind") orelse {
-            out_err.* = try planError(alloc, "step {d}: missing required 'kind' (\"agent\" or \"parallel\")", .{si});
+            out_err.* = try planError(alloc, "step {d}: missing required 'kind' (agent, parallel, pipeline, verify, human)", .{si});
             return null;
         };
         if (kind_v != .string) {
-            out_err.* = try planError(alloc, "step {d}: 'kind' must be a string (\"agent\" or \"parallel\")", .{si});
+            out_err.* = try planError(alloc, "step {d}: 'kind' must be a string", .{si});
             return null;
         }
         const kind: StepKind = if (std.mem.eql(u8, kind_v.string, "agent"))
             .agent
         else if (std.mem.eql(u8, kind_v.string, "parallel"))
             .parallel
+        else if (std.mem.eql(u8, kind_v.string, "pipeline"))
+            .pipeline
+        else if (std.mem.eql(u8, kind_v.string, "verify"))
+            .verify
+        else if (std.mem.eql(u8, kind_v.string, "human"))
+            .human
         else {
-            out_err.* = try planError(alloc, "step {d}: unknown kind '{s}' (expected \"agent\" or \"parallel\")", .{ si, kind_v.string });
+            out_err.* = try planError(alloc, "step {d}: unknown kind '{s}' (expected agent, parallel, pipeline, verify, or human)", .{ si, kind_v.string });
             return null;
         };
 
@@ -305,6 +362,27 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
             out_err.* = try planError(alloc, "step {d}: 'model' must be non-empty when provided", .{si});
             return null;
         }
+        if (sobj.get("profile")) |pv| {
+            if (fieldTypeErr(pv)) {
+                out_err.* = try planError(alloc, "step {d}: 'profile' must be a string", .{si});
+                return null;
+            }
+        }
+        const step_profile = optString(sobj, "profile");
+
+        var st = StepDef{
+            .kind = kind,
+            .id = "",
+            .title = "",
+            .model = step_model,
+            .profile = step_profile,
+            .tasks = try alloc.alloc(TaskDef, 0),
+            .items = try alloc.alloc([]const u8, 0),
+            .stages = try alloc.alloc(StageDef, 0),
+            .reviewers = try alloc.alloc(TaskDef, 0),
+        };
+        var st_ok = false;
+        defer if (!st_ok) st.freeOwned(alloc);
 
         switch (kind) {
             .agent => {
@@ -337,11 +415,19 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                         return null;
                     }
                 }
-                const profile = optString(sobj, "profile");
-                const tasks = try alloc.alloc(TaskDef, 1);
-                tasks[0] = .{ .id = id, .prompt = prompt, .model = step_model, .profile = profile };
-                steps[si] = .{ .kind = .agent, .id = id, .title = title, .model = step_model, .profile = profile, .tasks = tasks };
-                initialized += 1;
+                var session: ?[]const u8 = null;
+                if (sobj.get("session")) |sv_s| {
+                    if (sv_s != .string or sv_s.string.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (agent '{s}'): 'session' must be a non-empty string when provided", .{ si, id });
+                        return null;
+                    }
+                    session = sv_s.string;
+                }
+                alloc.free(st.tasks);
+                st.tasks = try alloc.alloc(TaskDef, 1);
+                st.tasks[0] = .{ .id = id, .prompt = prompt, .model = step_model, .profile = step_profile, .session = session };
+                st.id = id;
+                st.title = title;
             },
             .parallel => {
                 const title = optString(sobj, "title") orelse {
@@ -352,32 +438,19 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                     out_err.* = try planError(alloc, "step {d} (parallel): 'title' must be non-empty", .{si});
                     return null;
                 }
-                var compact = true;
                 if (sobj.get("compact")) |cv| {
                     if (cv == .bool) {
-                        compact = cv.bool;
+                        st.compact = cv.bool;
                     } else if (cv != .null) {
                         out_err.* = try planError(alloc, "step {d} (parallel '{s}'): 'compact' must be a boolean", .{ si, title });
                         return null;
                     }
                 }
-                const tasks_v = sobj.get("tasks") orelse {
-                    out_err.* = try planError(alloc, "step {d} (parallel '{s}'): missing required 'tasks' array (1..32 items)", .{ si, title });
-                    return null;
-                };
-                if (tasks_v != .array) {
-                    out_err.* = try planError(alloc, "step {d} (parallel '{s}'): 'tasks' must be an array", .{ si, title });
-                    return null;
-                }
-                const t_items = tasks_v.array.items;
-                if (t_items.len == 0 or t_items.len > _MAX_FANOUT) {
-                    out_err.* = try planError(alloc, "step {d} (parallel '{s}'): 'tasks' count must be in 1..32 (got {d})", .{ si, title, t_items.len });
-                    return null;
-                }
-                const tasks = try alloc.alloc(TaskDef, t_items.len);
-                steps[si] = .{ .kind = .parallel, .id = title, .title = title, .model = step_model, .profile = null, .compact = compact, .tasks = tasks };
-                initialized += 1;
+                const t_items = try requireArray(alloc, sobj, "tasks", 1, _MAX_FANOUT, si, title, out_err) orelse return null;
+                alloc.free(st.tasks);
+                st.tasks = try alloc.alloc(TaskDef, t_items.len);
                 for (t_items, 0..) |tv, ti| {
+                    st.tasks[ti] = .{ .id = "", .prompt = "" };
                     if (tv != .object) {
                         out_err.* = try planError(alloc, "step {d} task {d}: task must be a JSON object", .{ si, ti });
                         return null;
@@ -404,24 +477,234 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                             out_err.* = try planError(alloc, "step {d} task '{s}': 'model' must be a string", .{ si, tid });
                             return null;
                         }
-                    }
-                    const tmodel = optString(tobj, "model") orelse step_model;
-                    if (tobj.get("model")) |mv| {
                         if (mv == .string and mv.string.len == 0) {
                             out_err.* = try planError(alloc, "step {d} task '{s}': 'model' must be non-empty", .{ si, tid });
                             return null;
                         }
                     }
-                    for (tasks[0..ti], 0..) |prev_t, prev_idx| {
+                    const tmodel = optString(tobj, "model") orelse step_model;
+                    var tsession: ?[]const u8 = null;
+                    if (tobj.get("session")) |sv_s| {
+                        if (sv_s != .string or sv_s.string.len == 0) {
+                            out_err.* = try planError(alloc, "step {d} task '{s}': 'session' must be a non-empty string when provided", .{ si, tid });
+                            return null;
+                        }
+                        tsession = sv_s.string;
+                    }
+                    for (st.tasks[0..ti]) |prev_t| {
                         if (std.mem.eql(u8, prev_t.id, tid)) {
-                            out_err.* = try planError(alloc, "step {d} (parallel '{s}'): duplicate task id '{s}' (task indices {d} and {d}); task ids must be unique within a parallel step", .{ si, title, tid, prev_idx, ti });
+                            out_err.* = try planError(alloc, "step {d} (parallel '{s}'): duplicate task id '{s}'", .{ si, title, tid });
                             return null;
                         }
                     }
-                    tasks[ti] = .{ .id = tid, .prompt = tprompt, .model = tmodel, .profile = optString(tobj, "profile") };
+                    st.tasks[ti] = .{ .id = tid, .prompt = tprompt, .model = tmodel, .profile = optString(tobj, "profile"), .session = tsession };
                 }
+                st.id = title;
+                st.title = title;
+            },
+            .pipeline => {
+                const title = optString(sobj, "title") orelse {
+                    out_err.* = try planError(alloc, "step {d} (pipeline): 'title' is required and must be a non-empty string", .{si});
+                    return null;
+                };
+                if (title.len == 0) {
+                    out_err.* = try planError(alloc, "step {d} (pipeline): 'title' must be non-empty", .{si});
+                    return null;
+                }
+                if (sobj.get("compact")) |cv| {
+                    if (cv == .bool) {
+                        st.compact = cv.bool;
+                    } else if (cv != .null) {
+                        out_err.* = try planError(alloc, "step {d} (pipeline '{s}'): 'compact' must be a boolean", .{ si, title });
+                        return null;
+                    }
+                }
+                const ivals = try requireArray(alloc, sobj, "items", 1, _MAX_FANOUT, si, title, out_err) orelse return null;
+                alloc.free(st.items);
+                st.items = try alloc.alloc([]const u8, ivals.len);
+                for (ivals, 0..) |iv, ii| {
+                    if (iv != .string or iv.string.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (pipeline '{s}') item {d}: must be a non-empty string", .{ si, title, ii });
+                        return null;
+                    }
+                    st.items[ii] = iv.string;
+                }
+                const svals = try requireArray(alloc, sobj, "stages", 1, MAX_STAGES, si, title, out_err) orelse return null;
+                alloc.free(st.stages);
+                st.stages = try alloc.alloc(StageDef, svals.len);
+                for (svals, 0..) |stage_v, sgi| {
+                    st.stages[sgi] = .{ .id = "", .prompt = "" };
+                    if (stage_v != .object) {
+                        out_err.* = try planError(alloc, "step {d} (pipeline '{s}') stage {d}: must be an object", .{ si, title, sgi });
+                        return null;
+                    }
+                    const gobj = stage_v.object;
+                    const gid = optString(gobj, "id") orelse {
+                        out_err.* = try planError(alloc, "step {d} (pipeline '{s}') stage {d}: 'id' required non-empty string", .{ si, title, sgi });
+                        return null;
+                    };
+                    const gprompt = optString(gobj, "prompt") orelse {
+                        out_err.* = try planError(alloc, "step {d} (pipeline '{s}') stage '{s}': 'prompt' required non-empty string", .{ si, title, gid });
+                        return null;
+                    };
+                    if (gid.len == 0 or gprompt.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (pipeline '{s}') stage {d}: 'id' and 'prompt' must be non-empty", .{ si, title, sgi });
+                        return null;
+                    }
+                    var gmodel: ?[]const u8 = step_model;
+                    if (gobj.get("model")) |mv| {
+                        if (mv != .string or mv.string.len == 0) {
+                            out_err.* = try planError(alloc, "step {d} (pipeline '{s}') stage '{s}': 'model' must be a non-empty string", .{ si, title, gid });
+                            return null;
+                        }
+                        gmodel = mv.string;
+                    }
+                    for (st.stages[0..sgi]) |prev_s| {
+                        if (std.mem.eql(u8, prev_s.id, gid)) {
+                            out_err.* = try planError(alloc, "step {d} (pipeline '{s}'): duplicate stage id '{s}'", .{ si, title, gid });
+                            return null;
+                        }
+                    }
+                    st.stages[sgi] = .{ .id = gid, .prompt = gprompt, .model = gmodel };
+                }
+                st.id = title;
+                st.title = title;
+            },
+            .verify => {
+                const title = optString(sobj, "title") orelse {
+                    out_err.* = try planError(alloc, "step {d} (verify): 'title' is required and must be a non-empty string", .{si});
+                    return null;
+                };
+                if (title.len == 0) {
+                    out_err.* = try planError(alloc, "step {d} (verify): 'title' must be non-empty", .{si});
+                    return null;
+                }
+                const vprompt = optString(sobj, "prompt") orelse {
+                    out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'prompt' (quality rubric) is required non-empty string", .{ si, title });
+                    return null;
+                };
+                if (vprompt.len == 0) {
+                    out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'prompt' must be non-empty", .{ si, title });
+                    return null;
+                }
+                st.prompt = vprompt;
+                if (sobj.get("target")) |tv| {
+                    if (tv != .string or tv.string.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'target' must be a non-empty string when provided", .{ si, title });
+                        return null;
+                    }
+                    st.target = tv.string;
+                }
+                if (sobj.get("threshold")) |tv| {
+                    switch (tv) {
+                        .float => |f| st.threshold = f,
+                        .integer => |n| st.threshold = @floatFromInt(n),
+                        else => {
+                            out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'threshold' must be a number in 0..1", .{ si, title });
+                            return null;
+                        },
+                    }
+                    if (st.threshold < 0 or st.threshold > 1) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'threshold' must be between 0 and 1", .{ si, title });
+                        return null;
+                    }
+                }
+                if (sobj.get("max_rework")) |mv| {
+                    if (mv != .integer or mv.integer < 0 or mv.integer > MAX_REWORK_LIMIT) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'max_rework' must be an integer in 0..{d}", .{ si, title, MAX_REWORK_LIMIT });
+                        return null;
+                    }
+                    st.max_rework = @intCast(mv.integer);
+                }
+                if (sobj.get("strict")) |sv_b| {
+                    if (sv_b != .bool) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'strict' must be a boolean", .{ si, title });
+                        return null;
+                    }
+                    st.strict = sv_b.bool;
+                }
+                if (sobj.get("revise_prompt")) |rv| {
+                    if (rv != .string or rv.string.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'revise_prompt' must be a non-empty string", .{ si, title });
+                        return null;
+                    }
+                    st.revise_prompt = rv.string;
+                }
+                const rvals = try requireArray(alloc, sobj, "reviewers", 1, MAX_REVIEWERS, si, title, out_err) orelse return null;
+                alloc.free(st.reviewers);
+                st.reviewers = try alloc.alloc(TaskDef, rvals.len);
+                for (rvals, 0..) |rv_v, ri| {
+                    st.reviewers[ri] = .{ .id = "", .prompt = "" };
+                    if (rv_v != .object) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}') reviewer {d}: must be an object", .{ si, title, ri });
+                        return null;
+                    }
+                    const robj = rv_v.object;
+                    const rid = optString(robj, "id") orelse {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}') reviewer {d}: 'id' required non-empty string", .{ si, title, ri });
+                        return null;
+                    };
+                    const rprompt = optString(robj, "prompt") orelse {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}') reviewer '{s}': 'prompt' required non-empty string", .{ si, title, rid });
+                        return null;
+                    };
+                    if (rid.len == 0 or rprompt.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}') reviewer {d}: 'id' and 'prompt' must be non-empty", .{ si, title, ri });
+                        return null;
+                    }
+                    var rmodel: ?[]const u8 = step_model;
+                    if (robj.get("model")) |mv| {
+                        if (mv != .string or mv.string.len == 0) {
+                            out_err.* = try planError(alloc, "step {d} (verify '{s}') reviewer '{s}': 'model' must be non-empty string", .{ si, title, rid });
+                            return null;
+                        }
+                        rmodel = mv.string;
+                    }
+                    for (st.reviewers[0..ri]) |prev_r| {
+                        if (std.mem.eql(u8, prev_r.id, rid)) {
+                            out_err.* = try planError(alloc, "step {d} (verify '{s}'): duplicate reviewer id '{s}'", .{ si, title, rid });
+                            return null;
+                        }
+                    }
+                    st.reviewers[ri] = .{ .id = rid, .prompt = rprompt, .model = rmodel };
+                }
+                st.id = title;
+                st.title = title;
+            },
+            .human => {
+                const id = optString(sobj, "id") orelse {
+                    out_err.* = try planError(alloc, "step {d} (human): 'id' is required and must be a non-empty string", .{si});
+                    return null;
+                };
+                if (id.len == 0) {
+                    out_err.* = try planError(alloc, "step {d} (human): 'id' must be non-empty", .{si});
+                    return null;
+                }
+                var title: []const u8 = id;
+                if (sobj.get("title")) |tv| {
+                    if (tv != .string or tv.string.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (human '{s}'): 'title' must be non-empty string when provided", .{ si, id });
+                        return null;
+                    }
+                    title = tv.string;
+                }
+                const hprompt = optString(sobj, "prompt") orelse {
+                    out_err.* = try planError(alloc, "step {d} (human '{s}'): 'prompt' is required and must be a non-empty string", .{ si, id });
+                    return null;
+                };
+                if (hprompt.len == 0) {
+                    out_err.* = try planError(alloc, "step {d} (human '{s}'): 'prompt' must be non-empty", .{ si, id });
+                    return null;
+                }
+                st.id = id;
+                st.title = title;
+                st.prompt = hprompt;
             },
         }
+
+        steps[si] = st;
+        initialized += 1;
+        st_ok = true;
     }
 
     plan_ok = true;
@@ -433,6 +716,32 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
         .max_concurrency = max_conc,
         .model = plan_model,
     };
+}
+
+fn requireArray(
+    alloc: std.mem.Allocator,
+    sobj: std.json.ObjectMap,
+    key: []const u8,
+    min_len: usize,
+    max_len: usize,
+    si: usize,
+    title: []const u8,
+    out_err: *?RunSummary,
+) !?[]std.json.Value {
+    const v = sobj.get(key) orelse {
+        out_err.* = try planError(alloc, "step {d} ('{s}'): missing required '{s}' array ({d}..{d})", .{ si, title, key, min_len, max_len });
+        return null;
+    };
+    if (v != .array) {
+        out_err.* = try planError(alloc, "step {d} ('{s}'): '{s}' must be an array", .{ si, title, key });
+        return null;
+    }
+    const items = v.array.items;
+    if (items.len < min_len or items.len > max_len) {
+        out_err.* = try planError(alloc, "step {d} ('{s}'): '{s}' count must be in {d}..{d} (got {d})", .{ si, title, key, min_len, max_len, items.len });
+        return null;
+    }
+    return items;
 }
 
 fn planValueDesc(v: std.json.Value) []const u8 {
@@ -461,61 +770,98 @@ fn replaceAll(alloc: std.mem.Allocator, input: []const u8, needle: []const u8, r
     return out.toOwnedSlice(alloc);
 }
 
-/// Substitute `{{results}}` and `{{prev}}` in one pass so replacement text is not re-scanned.
-fn substitutePrompt(alloc: std.mem.Allocator, input: []const u8, prev: []const u8) ![]u8 {
-    const n1 = "{{results}}";
-    const n2 = "{{prev}}";
+pub const SubToken = struct { key: []const u8, val: []const u8 };
+
+/// Single-pass `{{key}}` substitution for arbitrary token names. Unknown tokens are
+/// preserved verbatim and inserted values are never rescanned.
+fn substituteTokens(alloc: std.mem.Allocator, input: []const u8, tokens: []const SubToken) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;
     while (pos < input.len) {
-        const idx_results = std.mem.indexOfPos(u8, input, pos, n1);
-        const idx_prev = std.mem.indexOfPos(u8, input, pos, n2);
-        const next_idx: ?usize = if (idx_results) |a| (if (idx_prev) |b| @min(a, b) else a) else idx_prev;
-        const idx = next_idx orelse break;
-        try out.appendSlice(alloc, input[pos..idx]);
-        try out.appendSlice(alloc, prev);
-        pos = if (std.mem.eql(u8, input[idx..][0..@min(n1.len, input.len - idx)], n1)) idx + n1.len else idx + n2.len;
+        const open = std.mem.indexOfPos(u8, input, pos, "{{") orelse break;
+        const close = std.mem.indexOfPos(u8, input, open + 2, "}}") orelse break;
+        const key = input[open + 2 .. close];
+        var matched: ?[]const u8 = null;
+        for (tokens) |t| {
+            if (std.mem.eql(u8, t.key, key)) {
+                matched = t.val;
+                break;
+            }
+        }
+        try out.appendSlice(alloc, input[pos..open]);
+        if (matched) |val| {
+            try out.appendSlice(alloc, val);
+            pos = close + 2;
+        } else {
+            try out.appendSlice(alloc, input[open .. close + 2]);
+            pos = close + 2;
+        }
     }
     try out.appendSlice(alloc, input[pos..]);
     return out.toOwnedSlice(alloc);
 }
 
-const WorkerShared = struct {
+/// Substitute `{{results}}` and `{{prev}}` in one pass so replacement text is not re-scanned.
+fn substitutePrompt(alloc: std.mem.Allocator, input: []const u8, prev: []const u8) ![]u8 {
+    return substituteTokens(alloc, input, &.{ .{ .key = "results", .val = prev }, .{ .key = "prev", .val = prev } });
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Execution context & session state
+// ═══════════════════════════════════════════════════════════════════════
+
+const ExecCtx = struct {
+    io: std.Io,
     alloc: std.mem.Allocator,
-    deps: Deps,
+    j: *journal.Journal,
+    journal_mutex: std.Io.Mutex = .init,
     guard: *journal.BudgetGuard,
-    stop_flag: ?*std.atomic.Value(bool),
-    specs: []const TaskSpec,
-    from_cache: []const bool,
-    results: []?TaskOutcome,
-    next_idx: std.atomic.Value(usize),
-};
+    opts: RunOptions,
+    deps: Deps,
+    plan_model: ?[]const u8 = null,
+    session_exec_mutex: std.Io.Mutex = .init,
+    sessions: std.StringHashMap([]u8), // guarded by session_exec_mutex; values owned by alloc
+    total_in: std.atomic.Value(u64) = .init(0),
+    total_out: std.atomic.Value(u64) = .init(0),
 
-fn workerLoop(w: *WorkerShared) void {
-    while (true) {
-        const i = w.next_idx.fetchAdd(1, .monotonic);
-        if (i >= w.specs.len) break;
-        if (isStopped(w.stop_flag)) break;
-        if (w.guard.check() != null) break;
-        if (w.from_cache[i]) continue;
+    fn deinit(self: *ExecCtx) void {
+        var it = self.sessions.iterator();
+        while (it.next()) |e| {
+            self.alloc.free(e.key_ptr.*);
+            self.alloc.free(e.value_ptr.*);
+        }
+        self.sessions.deinit();
+    }
 
-        const outcome_opt: ?TaskOutcome = blk: {
-            const res = w.deps.worker_fn(w.deps.worker_ctx, w.alloc, w.specs[i]) catch |err| {
-                const msg = std.fmt.allocPrint(w.alloc, "worker error: {s}", .{@errorName(err)}) catch break :blk null;
-                break :blk TaskOutcome{ .success = false, .output = msg };
-            };
-            break :blk res;
-        };
+    fn resolvedModel(self: *const ExecCtx, m: ?[]const u8) []const u8 {
+        return m orelse self.plan_model orelse self.opts.default_model;
+    }
 
-        if (outcome_opt) |out| {
-            const tok = out.input_tokens + out.output_tokens;
-            if (w.guard.session) |s| s.addTokens(tok);
-            if (w.guard.workflow) |wf| wf.addTokens(tok);
-            w.results[i] = out;
+    fn recordTokens(self: *ExecCtx, phase: []const u8, in_tok: u64, out_tok: u64) void {
+        const tok = in_tok + out_tok;
+        if (self.guard.session) |s| s.addTokens(tok);
+        if (self.guard.workflow) |w| w.addTokens(tok);
+        addPhaseOnly(self.guard, phase, tok);
+        _ = self.total_in.fetchAdd(in_tok, .monotonic);
+        _ = self.total_out.fetchAdd(out_tok, .monotonic);
+    }
+
+    /// Update session history map for `label`. Caller must hold `session_exec_mutex`
+    /// or be on the main thread with no worker threads running.
+    fn updateSession(self: *ExecCtx, label: []const u8, hist_json: []const u8) !void {
+        const val_copy = try self.alloc.dupe(u8, hist_json);
+        errdefer self.alloc.free(val_copy);
+        if (self.sessions.getPtr(label)) |slot| {
+            self.alloc.free(slot.*);
+            slot.* = val_copy;
+        } else {
+            const key_copy = try self.alloc.dupe(u8, label);
+            errdefer self.alloc.free(key_copy);
+            try self.sessions.put(key_copy, val_copy);
         }
     }
-}
+};
 
 fn addPhaseOnly(guard: *journal.BudgetGuard, phase: []const u8, tokens: u64) void {
     if (guard.session) |s| s.addPhaseTokens(phase, tokens);
@@ -534,20 +880,89 @@ fn gateErrorMessage(alloc: std.mem.Allocator, guard: *journal.BudgetGuard) ![]u8
     return try alloc.dupe(u8, "step stopped");
 }
 
-fn runStep(
-    alloc: std.mem.Allocator,
-    j: *journal.Journal,
-    guard: *journal.BudgetGuard,
-    opts: RunOptions,
-    deps: Deps,
-    plan_model: ?[]const u8,
+/// Shared worker-pool state for `agent` and `parallel` steps.
+const WorkerShared = struct {
+    ctx: *ExecCtx,
+    specs: []const TaskSpec,
+    from_cache: []const bool,
+    results: []?TaskOutcome,
+    next_idx: std.atomic.Value(usize),
+};
+
+fn workerLoop(w: *WorkerShared) void {
+    const ctx = w.ctx;
+    while (true) {
+        const i = w.next_idx.fetchAdd(1, .monotonic);
+        if (i >= w.specs.len) break;
+        if (isStopped(ctx.opts.stop_flag)) break;
+        if (ctx.guard.check() != null) break;
+        if (w.from_cache[i]) continue;
+
+        const spec = w.specs[i];
+        const has_session = spec.session != null;
+        if (has_session) ctx.session_exec_mutex.lockUncancelable(ctx.io);
+        defer if (has_session) ctx.session_exec_mutex.unlock(ctx.io);
+
+        var task_spec = spec;
+        if (has_session) {
+            if (ctx.sessions.get(spec.session.?)) |hist| task_spec.history = hist;
+        }
+
+        const outcome_opt: ?TaskOutcome = blk: {
+            const res = ctx.deps.worker_fn(ctx.deps.worker_ctx, ctx.alloc, task_spec) catch |err| {
+                const msg = std.fmt.allocPrint(ctx.alloc, "worker error: {s}", .{@errorName(err)}) catch break :blk null;
+                break :blk TaskOutcome{ .success = false, .output = msg };
+            };
+            break :blk res;
+        };
+
+        if (outcome_opt) |out| {
+            const tok = out.input_tokens + out.output_tokens;
+            if (ctx.guard.session) |s| s.addTokens(tok);
+            if (ctx.guard.workflow) |wf| wf.addTokens(tok);
+            if (has_session and out.success) {
+                if (out.history) |h| ctx.updateSession(spec.session.?, h) catch {};
+            }
+            w.results[i] = out;
+        }
+    }
+}
+
+fn spawnAndJoinWorkers(ctx: *ExecCtx, shared: *WorkerShared, max_concurrency: usize, n_uncached: usize) !void {
+    _ = ctx;
+    const worker_count = @min(n_uncached, max_concurrency);
+    if (worker_count == 0) return;
+    if (worker_count == 1) {
+        workerLoop(shared);
+        return;
+    }
+    var threads: [_MAX_CONCURRENCY]std.Thread = undefined;
+    var spawned: usize = 0;
+    var spawn_err: ?anyerror = null;
+    while (spawned < worker_count) {
+        const t = std.Thread.spawn(.{}, workerLoop, .{shared}) catch |err| {
+            spawn_err = err;
+            break;
+        };
+        threads[spawned] = t;
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    if (spawn_err) |err| return err;
+}
+
+/// Run `agent` and `parallel` steps (original semantics preserved).
+fn runAgentOrParallelStep(
+    ctx: *ExecCtx,
     max_concurrency: usize,
     si: usize,
     step: StepDef,
     prev_agg: []const u8,
-    summary_in: *u64,
-    summary_out: *u64,
 ) !StepRunResult {
+    const alloc = ctx.alloc;
+    const j = ctx.j;
+    const guard = ctx.guard;
+    const opts = ctx.opts;
     const n = step.tasks.len;
     const phase = step.title;
 
@@ -594,33 +1009,51 @@ fn runStep(
         else
             try std.fmt.allocPrint(alloc, "s{d}:p{d}:{s}", .{ si, i, td.id });
         prompts[i] = try substitutePrompt(alloc, td.prompt, prev_agg);
-        const model_str = td.model orelse step.model orelse plan_model orelse opts.default_model;
+        const model_str = ctx.resolvedModel(td.model);
         specs[i] = .{
             .id = td.id,
             .prompt = prompts[i],
             .model = model_str,
             .profile = td.profile,
             .phase = phase,
+            .session = td.session,
         };
-        sigs[i] = journal.signature(prompts[i], model_str);
+        var sig = journal.signature(prompts[i], model_str);
+        if (td.session) |slabel| {
+            sig = std.hash.Wyhash.hash(sig, slabel);
+            // Bind session context snapshot into signature on cache lookup below.
+        }
+        sigs[i] = sig;
     }
 
     emit(opts, .step_start, phase, step.id, switch (step.kind) {
         .agent => "agent",
         .parallel => "parallel",
+        else => unreachable,
     });
 
-    // Journal lookups happen strictly on main thread before spawning workers.
+    // Session map pre-population for cache lookups & lookups on main thread.
     for (0..n) |i| {
-        if (j.lookup(node_keys[i], sigs[i])) |c| {
+        var sig = sigs[i];
+        if (specs[i].session) |slabel| {
+            ctx.session_exec_mutex.lockUncancelable(ctx.io);
+            if (ctx.sessions.get(slabel)) |h| sig = std.hash.Wyhash.hash(sig, h);
+            ctx.session_exec_mutex.unlock(ctx.io);
+            sigs[i] = sig;
+        }
+        if (j.lookup(node_keys[i], sig)) |c| {
             results[i] = TaskOutcome{
                 .success = true,
                 .output = c.output,
                 .input_tokens = c.input_tokens,
                 .output_tokens = c.output_tokens,
+                .history = c.history,
             };
             from_cache[i] = true;
             guard.record(phase, c.input_tokens, c.output_tokens);
+            if (specs[i].session) |slabel| {
+                if (c.history) |h| try ctx.updateSession(slabel, h);
+            }
         }
     }
 
@@ -635,35 +1068,14 @@ fn runStep(
     }
 
     if (n_uncached > 0) {
-        const worker_count = @min(n_uncached, max_concurrency);
         var shared = WorkerShared{
-            .alloc = alloc,
-            .deps = deps,
-            .guard = guard,
-            .stop_flag = opts.stop_flag,
+            .ctx = ctx,
             .specs = specs,
             .from_cache = from_cache,
             .results = results,
             .next_idx = std.atomic.Value(usize).init(0),
         };
-
-        if (worker_count == 1) {
-            workerLoop(&shared);
-        } else {
-            var threads: [_MAX_CONCURRENCY]std.Thread = undefined;
-            var spawned: usize = 0;
-            var spawn_err: ?anyerror = null;
-            while (spawned < worker_count) {
-                const t = std.Thread.spawn(.{}, workerLoop, .{&shared}) catch |err| {
-                    spawn_err = err;
-                    break;
-                };
-                threads[spawned] = t;
-                spawned += 1;
-            }
-            for (threads[0..spawned]) |t| t.join();
-            if (spawn_err) |err| return err;
-        }
+        try spawnAndJoinWorkers(ctx, &shared, max_concurrency, n_uncached);
 
         // All threads joined. Phase breakdown on main thread only (workers already
         // atomically charged spent_tokens via addTokens).
@@ -674,11 +1086,11 @@ fn runStep(
             if (results[i]) |*out| {
                 const tok = out.input_tokens + out.output_tokens;
                 addPhaseOnly(guard, phase, tok);
-                summary_in.* += out.input_tokens;
-                summary_out.* += out.output_tokens;
+                _ = ctx.total_in.fetchAdd(out.input_tokens, .monotonic);
+                _ = ctx.total_out.fetchAdd(out.output_tokens, .monotonic);
 
                 if (out.success and !stopped_now) {
-                    try j.recordSuccess(node_keys[i], sigs[i], phase, out.output, out.input_tokens, out.output_tokens);
+                    try j.recordSuccessWithHistory(node_keys[i], sigs[i], phase, out.output, out.input_tokens, out.output_tokens, out.history);
                 }
 
                 var dbuf: [64]u8 = undefined;
@@ -760,6 +1172,527 @@ fn runStep(
     return .{ .ok = try agg.toOwnedSlice(alloc) };
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// Pipeline step (item-major, no barrier between stages)
+// ═══════════════════════════════════════════════════════════════════════
+
+const PipeShared = struct {
+    ctx: *ExecCtx,
+    si: usize,
+    step: StepDef,
+    prev_agg: []const u8,
+    max_concurrency: usize,
+    next_item: std.atomic.Value(usize) = .init(0),
+    item_outputs: []?[]u8, // owned per item on success; protected by mutex only on write of distinct slots (safe)
+
+    fn runItem(self: *PipeShared, ii: usize) void {
+        const ctx = self.ctx;
+        const alloc = ctx.alloc;
+        const item_val = self.step.items[ii];
+        const phase = self.step.title;
+        var stage_prev: ?[]u8 = null;
+        defer if (stage_prev) |sp| alloc.free(sp);
+
+        for (self.step.stages, 0..) |stg, sgi| {
+            if (isStopped(ctx.opts.stop_flag) or ctx.guard.check() != null) return;
+            const prev_for_item = if (stage_prev) |sp| sp else self.prev_agg;
+            const prompt = substituteTokens(alloc, stg.prompt, &.{
+                .{ .key = "item", .val = item_val },
+                .{ .key = "prev", .val = prev_for_item },
+                .{ .key = "results", .val = self.prev_agg },
+            }) catch return;
+            defer alloc.free(prompt);
+
+            const model_str = ctx.resolvedModel(stg.model orelse self.step.model);
+            const node_key = std.fmt.allocPrint(alloc, "s{d}:pipe{d}:st{d}", .{ self.si, ii, sgi }) catch return;
+            defer alloc.free(node_key);
+            var sig = journal.signature(prompt, model_str);
+            sig = std.hash.Wyhash.hash(sig, item_val);
+
+            var label_buf: [96]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "{d}:{s}", .{ ii + 1, stg.id }) catch stg.id;
+
+            var final_out: []u8 = undefined;
+            var hit_cache = false;
+
+            ctx.journal_mutex.lockUncancelable(ctx.io);
+            const cached_opt = ctx.j.lookup(node_key, sig);
+            ctx.journal_mutex.unlock(ctx.io);
+            if (cached_opt) |c| {
+                const c_var = c;
+                final_out = c_var.output;
+                const h = c_var.history;
+                if (h) |hh| alloc.free(hh);
+                ctx.guard.record(phase, c_var.input_tokens, c_var.output_tokens);
+                hit_cache = true;
+                emit(ctx.opts, .task_done, phase, label, "cache hit");
+            }
+
+            if (!hit_cache) {
+                emit(ctx.opts, .task_start, phase, label, model_str);
+                var outcome = ctx.deps.worker_fn(ctx.deps.worker_ctx, alloc, .{
+                    .id = stg.id,
+                    .prompt = prompt,
+                    .model = model_str,
+                    .profile = self.step.profile,
+                    .phase = phase,
+                }) catch |err| TaskOutcome{
+                    .success = false,
+                    .output = std.fmt.allocPrint(alloc, "worker error: {s}", .{@errorName(err)}) catch return,
+                };
+                ctx.recordTokens(phase, outcome.input_tokens, outcome.output_tokens);
+
+                if (outcome.success and !isStopped(ctx.opts.stop_flag)) {
+                    ctx.journal_mutex.lockUncancelable(ctx.io);
+                    ctx.j.recordSuccessWithHistory(node_key, sig, phase, outcome.output, outcome.input_tokens, outcome.output_tokens, outcome.history) catch {};
+                    ctx.journal_mutex.unlock(ctx.io);
+                }
+
+                const tok = outcome.input_tokens + outcome.output_tokens;
+                if (!outcome.success) {
+                    emit(ctx.opts, .task_failed, phase, label, "failed");
+                    outcome.deinit(alloc);
+                    return;
+                }
+                var dbuf: [64]u8 = undefined;
+                const detail = std.fmt.bufPrint(&dbuf, "{d} tok", .{tok}) catch "done";
+                emit(ctx.opts, .task_done, phase, label, detail);
+                final_out = outcome.output;
+                if (outcome.history) |h| alloc.free(h);
+            }
+
+            if (sgi + 1 == self.step.stages.len) {
+                self.item_outputs[ii] = final_out;
+            } else {
+                if (stage_prev) |old| alloc.free(old);
+                stage_prev = final_out;
+            }
+        }
+    }
+
+    fn threadMain(self: *PipeShared) void {
+        while (true) {
+            const ii = self.next_item.fetchAdd(1, .monotonic);
+            if (ii >= self.step.items.len) break;
+            if (isStopped(self.ctx.opts.stop_flag) or self.ctx.guard.check() != null) break;
+            self.runItem(ii);
+        }
+    }
+};
+
+fn runPipelineStep(ctx: *ExecCtx, max_concurrency: usize, si: usize, step: StepDef, prev_agg: []const u8) !StepRunResult {
+    const alloc = ctx.alloc;
+    const phase = step.title;
+    if (isStopped(ctx.opts.stop_flag)) {
+        emit(ctx.opts, .skipped, phase, step.id, "aborted");
+        return .{ .failed = try alloc.dupe(u8, AbortMsg) };
+    }
+    if (ctx.guard.check()) |ex| {
+        const msg = try ctx.guard.formatExhaustion(ex);
+        emit(ctx.opts, .skipped, phase, step.id, "budget exhausted");
+        return .{ .failed = msg };
+    }
+
+    emit(ctx.opts, .step_start, phase, step.id, "pipeline");
+    const n_items = step.items.len;
+    const item_outputs = try alloc.alloc(?[]u8, n_items);
+    defer {
+        for (item_outputs) |io_opt| if (io_opt) |s| alloc.free(s);
+        alloc.free(item_outputs);
+    }
+    for (item_outputs) |*slot| slot.* = null;
+
+    var shared = PipeShared{
+        .ctx = ctx,
+        .si = si,
+        .step = step,
+        .prev_agg = prev_agg,
+        .max_concurrency = max_concurrency,
+        .item_outputs = item_outputs,
+    };
+    const worker_count = @min(n_items, max_concurrency);
+    if (worker_count <= 1) {
+        shared.threadMain();
+    } else {
+        var threads: [_MAX_CONCURRENCY]std.Thread = undefined;
+        var spawned: usize = 0;
+        var spawn_err: ?anyerror = null;
+        while (spawned < worker_count) {
+            const t = std.Thread.spawn(.{}, PipeShared.threadMain, .{&shared}) catch |err| {
+                spawn_err = err;
+                break;
+            };
+            threads[spawned] = t;
+            spawned += 1;
+        }
+        for (threads[0..spawned]) |t| t.join();
+        if (spawn_err) |err| return err;
+    }
+
+    if (isStopped(ctx.opts.stop_flag)) {
+        return .{ .failed = try alloc.dupe(u8, AbortMsg) };
+    }
+
+    var agg = std.ArrayList(u8).empty;
+    errdefer agg.deinit(alloc);
+    var success_count: usize = 0;
+    for (step.items, 0..) |item_str, ii| {
+        if (item_outputs[ii]) |out_s| {
+            if (success_count > 0) try agg.appendSlice(alloc, "\n\n");
+            try agg.print(alloc, "### {s}\n{s}", .{ item_str, out_s });
+            success_count += 1;
+        } else if (!step.compact) {
+            if (agg.items.len > 0) try agg.appendSlice(alloc, "\n\n");
+            try agg.print(alloc, "[failed item: {s}]", .{item_str});
+        }
+    }
+
+    if (success_count == 0) {
+        agg.deinit(alloc);
+        if (ctx.guard.check() != null) return .{ .failed = try gateErrorMessage(alloc, ctx.guard) };
+        return .{ .failed = try std.fmt.allocPrint(alloc, "All items failed in pipeline step {d} ('{s}')", .{ si, step.title }) };
+    }
+
+    return .{ .ok = try agg.toOwnedSlice(alloc) };
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Verify step (parallel multi-reviewer quality gate + bounded rework)
+// ═══════════════════════════════════════════════════════════════════════
+
+/// Parse verdict from reviewer output. Returns `true` = PASS, `false` = FAIL,
+/// `null` = undecided (never treated as PASS).
+pub fn parseVerdict(output: []const u8) ?bool {
+    const window = if (output.len > 600) output[output.len - 600 ..] else output;
+    // 1. Look for "verdict:" (last occurrence) case-insensitively.
+    var last_pos: ?usize = null;
+    var i: usize = 0;
+    while (i + 8 <= window.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(window[i .. i + 8], "verdict:")) last_pos = i;
+    }
+    if (last_pos) |vp| {
+        var rest = std.mem.trim(u8, window[vp + 8 ..], " \t:*_#");
+        // Strip trailing markdown bold markers / punctuation and scan leading word.
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isAlphabetic(rest[end])) : (end += 1) {}
+        rest = rest[0..end];
+        if (std.ascii.eqlIgnoreCase(rest, "pass") or std.ascii.eqlIgnoreCase(rest, "passed")) return true;
+        if (std.ascii.eqlIgnoreCase(rest, "fail") or std.ascii.eqlIgnoreCase(rest, "failed")) return false;
+        return null;
+    }
+    // 2. Fallback: last non-empty trimmed line equals PASS or FAIL.
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    var last_line: []const u8 = "";
+    while (lines.next()) |ln| {
+        const t = std.mem.trim(u8, ln, " \t\r*_#");
+        if (t.len > 0) last_line = t;
+    }
+    if (std.ascii.eqlIgnoreCase(last_line, "pass")) return true;
+    if (std.ascii.eqlIgnoreCase(last_line, "fail")) return false;
+    return null;
+}
+
+/// Run a single model call on the main thread with journal + budget accounting.
+/// Returns owned output on success, or null (sets `err_msg` to owned message) on failure/skip.
+fn runMainThreadCall(
+    ctx: *ExecCtx,
+    node_key: []const u8,
+    prompt: []const u8,
+    model: []const u8,
+    profile: ?[]const u8,
+    task_id: []const u8,
+    phase: []const u8,
+    err_out: *?[]u8,
+) !?[]u8 {
+    const alloc = ctx.alloc;
+    if (isStopped(ctx.opts.stop_flag)) {
+        err_out.* = try alloc.dupe(u8, AbortMsg);
+        return null;
+    }
+    if (ctx.guard.check()) |ex| {
+        err_out.* = try ctx.guard.formatExhaustion(ex);
+        return null;
+    }
+    var sig = journal.signature(prompt, model);
+    sig = std.hash.Wyhash.hash(sig, task_id);
+    if (ctx.j.lookup(node_key, sig)) |c| {
+        const c_var = c;
+        if (c_var.history) |h| alloc.free(h);
+        ctx.guard.record(phase, c_var.input_tokens, c_var.output_tokens);
+        emit(ctx.opts, .task_done, phase, task_id, "cache hit");
+        return c_var.output;
+    }
+
+    emit(ctx.opts, .task_start, phase, task_id, model);
+    var outcome = ctx.deps.worker_fn(ctx.deps.worker_ctx, alloc, .{
+        .id = task_id,
+        .prompt = prompt,
+        .model = model,
+        .profile = profile,
+        .phase = phase,
+    }) catch |err| TaskOutcome{
+        .success = false,
+        .output = try std.fmt.allocPrint(alloc, "worker error: {s}", .{@errorName(err)}),
+    };
+    ctx.recordTokens(phase, outcome.input_tokens, outcome.output_tokens);
+    defer outcome.deinit(alloc);
+
+    if (!outcome.success or isStopped(ctx.opts.stop_flag)) {
+        err_out.* = try alloc.dupe(u8, if (isStopped(ctx.opts.stop_flag)) AbortMsg else outcome.output);
+        emit(ctx.opts, .task_failed, phase, task_id, "failed");
+        return null;
+    }
+    try ctx.j.recordSuccess(node_key, sig, phase, outcome.output, outcome.input_tokens, outcome.output_tokens);
+    emit(ctx.opts, .task_done, phase, task_id, "done");
+    return try alloc.dupe(u8, outcome.output);
+}
+
+fn runVerifyStep(ctx: *ExecCtx, max_concurrency: usize, si: usize, step: StepDef, prev_agg: []const u8) !StepRunResult {
+    const alloc = ctx.alloc;
+    const phase = step.title;
+    if (isStopped(ctx.opts.stop_flag)) {
+        emit(ctx.opts, .skipped, phase, step.id, "aborted");
+        return .{ .failed = try alloc.dupe(u8, AbortMsg) };
+    }
+    if (ctx.guard.check()) |ex| {
+        return .{ .failed = try ctx.guard.formatExhaustion(ex) };
+    }
+
+    emit(ctx.opts, .step_start, phase, step.id, "verify");
+    const goal = try substitutePrompt(alloc, step.prompt.?, prev_agg);
+    defer alloc.free(goal);
+    const target_tmpl = step.target orelse "{{prev}}";
+    var draft = try substituteTokens(alloc, target_tmpl, &.{
+        .{ .key = "prev", .val = prev_agg },
+        .{ .key = "results", .val = prev_agg },
+    });
+    defer alloc.free(draft);
+
+    var round: usize = 0;
+    while (true) {
+        const n_rev = step.reviewers.len;
+        const r_prompts = try alloc.alloc([]u8, n_rev);
+        defer {
+            for (r_prompts) |p| alloc.free(p);
+            alloc.free(r_prompts);
+        }
+        const r_nodes = try alloc.alloc([]u8, n_rev);
+        defer {
+            for (r_nodes) |k| alloc.free(k);
+            alloc.free(r_nodes);
+        }
+        const r_specs = try alloc.alloc(TaskSpec, n_rev);
+        defer alloc.free(r_specs);
+        const r_sigs = try alloc.alloc(u64, n_rev);
+        defer alloc.free(r_sigs);
+        const r_results = try alloc.alloc(?TaskOutcome, n_rev);
+        defer {
+            for (r_results) |*r| if (r.*) |*out| out.deinit(alloc);
+            alloc.free(r_results);
+        }
+        const r_cached = try alloc.alloc(bool, n_rev);
+        defer alloc.free(r_cached);
+
+        for (0..n_rev) |i| {
+            r_results[i] = null;
+            r_cached[i] = false;
+        }
+
+        for (step.reviewers, 0..) |rev, ri| {
+            const base_p = try substituteTokens(alloc, rev.prompt, &.{
+                .{ .key = "target", .val = draft },
+                .{ .key = "prev", .val = draft },
+                .{ .key = "results", .val = draft },
+            });
+            defer alloc.free(base_p);
+            r_prompts[ri] = try std.fmt.allocPrint(alloc, "{s}\n\n## Quality rubric / goal\n{s}", .{ base_p, goal });
+            r_nodes[ri] = try std.fmt.allocPrint(alloc, "s{d}:v{d}:r{d}:{s}", .{ si, round, ri, rev.id });
+            r_specs[ri] = .{
+                .id = rev.id,
+                .prompt = r_prompts[ri],
+                .model = ctx.resolvedModel(rev.model),
+                .profile = step.profile,
+                .phase = phase,
+            };
+            r_sigs[ri] = journal.signature(r_prompts[ri], r_specs[ri].model.?);
+        }
+
+        var n_uncached: usize = 0;
+        for (0..n_rev) |i| {
+            if (ctx.j.lookup(r_nodes[i], r_sigs[i])) |c| {
+                r_results[i] = TaskOutcome{
+                    .success = true,
+                    .output = c.output,
+                    .input_tokens = c.input_tokens,
+                    .output_tokens = c.output_tokens,
+                    .history = c.history,
+                };
+                r_cached[i] = true;
+                ctx.guard.record(phase, c.input_tokens, c.output_tokens);
+            } else {
+                n_uncached += 1;
+            }
+        }
+
+        if (n_uncached > 0) {
+            var shared = WorkerShared{
+                .ctx = ctx,
+                .specs = r_specs,
+                .from_cache = r_cached,
+                .results = r_results,
+                .next_idx = std.atomic.Value(usize).init(0),
+            };
+            try spawnAndJoinWorkers(ctx, &shared, max_concurrency, n_uncached);
+
+            const stopped_now = isStopped(ctx.opts.stop_flag);
+            for (0..n_rev) |i| {
+                if (r_cached[i]) continue;
+                if (r_results[i]) |*out| {
+                    addPhaseOnly(ctx.guard, phase, out.input_tokens + out.output_tokens);
+                    _ = ctx.total_in.fetchAdd(out.input_tokens, .monotonic);
+                    _ = ctx.total_out.fetchAdd(out.output_tokens, .monotonic);
+                    if (out.success and !stopped_now) {
+                        try ctx.j.recordSuccess(r_nodes[i], r_sigs[i], phase, out.output, out.input_tokens, out.output_tokens);
+                    }
+                }
+            }
+        }
+
+        // Aggregate verdicts deterministically in reviewer order.
+        var pass_count: usize = 0;
+        var undecided_count: usize = 0;
+        var feedback = std.ArrayList(u8).empty;
+        defer feedback.deinit(alloc);
+        for (0..n_rev) |ri| {
+            if (r_results[ri]) |out| {
+                const verdict: ?bool = if (out.success) parseVerdict(out.output) else null;
+                if (verdict) |v| {
+                    if (v) {
+                        pass_count += 1;
+                        emit(ctx.opts, .task_done, phase, step.reviewers[ri].id, "VERDICT: PASS");
+                    } else {
+                        try feedback.print(alloc, "- {s} [FAIL]: {s}\n\n", .{ step.reviewers[ri].id, out.output });
+                        emit(ctx.opts, .task_done, phase, step.reviewers[ri].id, "VERDICT: FAIL (request rework)");
+                    }
+                } else {
+                    undecided_count += 1;
+                    try feedback.print(alloc, "- {s} [UNDECIDED/no verdict]: {s}\n\n", .{ step.reviewers[ri].id, out.output });
+                    emit(ctx.opts, .task_failed, phase, step.reviewers[ri].id, "undecided");
+                }
+            } else {
+                undecided_count += 1;
+                try feedback.print(alloc, "- {s} [NOT RUN]: reviewer did not complete\n\n", .{step.reviewers[ri].id});
+            }
+        }
+
+        const pass_fraction = @as(f64, @floatFromInt(pass_count)) / @as(f64, @floatFromInt(n_rev));
+        const passed = (undecided_count == 0 and pass_fraction + 1e-9 >= step.threshold);
+
+        if (isStopped(ctx.opts.stop_flag)) {
+            return .{ .failed = try alloc.dupe(u8, AbortMsg) };
+        }
+        if (ctx.guard.check()) |ex| {
+            return .{ .failed = try ctx.guard.formatExhaustion(ex) };
+        }
+
+        if (passed) {
+            var label_buf: [64]u8 = undefined;
+            const detail = std.fmt.bufPrint(&label_buf, "passed round {d} ({d}/{d})", .{ round + 1, pass_count, n_rev }) catch "passed";
+            emit(ctx.opts, .step_done, phase, step.id, detail);
+            return .{ .ok = try alloc.dupe(u8, draft) };
+        }
+
+        if (round >= step.max_rework) {
+            if (step.strict) {
+                return .{ .failed = try std.fmt.allocPrint(alloc, "Verify gate '{s}' failed after {d} rework rounds ({d}/{d} PASS).\nFeedback:\n{s}", .{ step.title, step.max_rework, pass_count, n_rev, feedback.items }) };
+            }
+            emit(ctx.opts, .step_done, phase, step.id, "max_rework reached (returning best draft)");
+            return .{ .ok = try alloc.dupe(u8, draft) };
+        }
+
+        // Rework round: run reviser with aggregated feedback.
+        const rev_prompt = if (step.revise_prompt) |rp|
+            try substituteTokens(alloc, rp, &.{
+                .{ .key = "goal", .val = goal },
+                .{ .key = "draft", .val = draft },
+                .{ .key = "feedback", .val = feedback.items },
+                .{ .key = "prev", .val = draft },
+                .{ .key = "results", .val = draft },
+            })
+        else
+            try std.fmt.allocPrint(alloc, "You are the reviser for the following goal:\n{s}\n\nCurrent draft:\n{s}\n\nReviewer feedback to address:\n{s}\nProduce the complete revised deliverable only, without meta-commentary.", .{ goal, draft, feedback.items });
+        defer alloc.free(rev_prompt);
+
+        const rev_key = try std.fmt.allocPrint(alloc, "s{d}:v{d}:reviser", .{ si, round });
+        defer alloc.free(rev_key);
+        var call_err: ?[]u8 = null;
+        defer if (call_err) |e| alloc.free(e);
+        const new_draft_opt = try runMainThreadCall(ctx, rev_key, rev_prompt, ctx.resolvedModel(step.model), step.profile, "reviser", phase, &call_err);
+        if (new_draft_opt) |nd| {
+            alloc.free(draft);
+            draft = nd;
+        } else {
+            return .{ .failed = try alloc.dupe(u8, call_err orelse "verify reviser failed") };
+        }
+
+        round += 1;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Human step (interactive HITL, journaled)
+// ═══════════════════════════════════════════════════════════════════════
+
+fn runHumanStep(ctx: *ExecCtx, si: usize, step: StepDef, prev_agg: []const u8) !StepRunResult {
+    const alloc = ctx.alloc;
+    const phase = step.title;
+    if (isStopped(ctx.opts.stop_flag)) {
+        emit(ctx.opts, .skipped, phase, step.id, "aborted");
+        return .{ .failed = try alloc.dupe(u8, AbortMsg) };
+    }
+    const question = try substitutePrompt(alloc, step.prompt.?, prev_agg);
+    defer alloc.free(question);
+
+    const node_key = try std.fmt.allocPrint(alloc, "s{d}:h:{s}", .{ si, step.id });
+    defer alloc.free(node_key);
+    const sig = journal.signature(question, "human");
+
+    if (ctx.j.lookup(node_key, sig)) |c| {
+        const c_var = c;
+        if (c_var.history) |h| alloc.free(h);
+        emit(ctx.opts, .step_start, phase, step.id, "human");
+        emit(ctx.opts, .task_done, phase, step.id, "answered (cache hit)");
+        return .{ .ok = c_var.output };
+    }
+
+    emit(ctx.opts, .step_start, phase, step.id, "human");
+    emit(ctx.opts, .task_start, phase, step.id, "waiting for user input");
+
+    const handler = ctx.opts.human_handler orelse {
+        emit(ctx.opts, .skipped, phase, step.id, "no human handler");
+        return .{ .failed = try std.fmt.allocPrint(alloc, "Human step '{s}' requires interactive user input, but no human handler is available (non-interactive mode). Run this plan in the interactive shell or remove the human step.", .{step.id}) };
+    };
+
+    const ans_opt = handler(ctx.opts.human_ctx, question, alloc) catch |err| {
+        return .{ .failed = try std.fmt.allocPrint(alloc, "Human step '{s}' input failed: {s}", .{ step.id, @errorName(err) }) };
+    };
+    const answer = ans_opt orelse {
+        return .{ .failed = try std.fmt.allocPrint(alloc, "Human step '{s}' was cancelled (no input provided)", .{step.id}) };
+    };
+    defer alloc.free(answer);
+
+    if (isStopped(ctx.opts.stop_flag)) {
+        return .{ .failed = try alloc.dupe(u8, AbortMsg) };
+    }
+    try ctx.j.recordSuccess(node_key, sig, phase, answer, 0, 0);
+    emit(ctx.opts, .task_done, phase, step.id, "answered");
+    return .{ .ok = try alloc.dupe(u8, answer) };
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Entry point
+// ═══════════════════════════════════════════════════════════════════════
+
 /// Execute a validated workflow plan.
 ///
 /// `summary.input_tokens` / `summary.output_tokens` count only NEW tokens spent by
@@ -772,8 +1705,10 @@ pub fn runWorkflow(alloc: std.mem.Allocator, io: std.Io, plan_json: []const u8, 
     const plan = plan_opt.?;
 
     defer plan.parsed.deinit();
-    defer alloc.free(plan.steps);
-    defer for (plan.steps) |s| alloc.free(s.tasks);
+    defer {
+        for (plan.steps) |*s| s.freeOwned(alloc);
+        alloc.free(plan.steps);
+    }
 
     const run_id_str: []u8 = if (opts.run_id) |rid| blk: {
         if (!validRunId(rid)) {
@@ -799,16 +1734,31 @@ pub fn runWorkflow(alloc: std.mem.Allocator, io: std.Io, plan_json: []const u8, 
     var j = try journal.Journal.open(io, alloc, run_dir);
     defer j.deinit();
 
+    var ectx = ExecCtx{
+        .io = io,
+        .alloc = alloc,
+        .j = &j,
+        .guard = &guard,
+        .opts = opts,
+        .deps = deps,
+        .plan_model = plan.model,
+        .sessions = std.StringHashMap([]u8).init(alloc),
+    };
+    defer ectx.deinit();
+
     const steps_total = plan.steps.len;
     var steps_completed: usize = 0;
-    var total_in: u64 = 0;
-    var total_out: u64 = 0;
 
     var prev_agg: []u8 = try alloc.dupe(u8, "");
     defer alloc.free(prev_agg);
 
     for (plan.steps, 0..) |step, si| {
-        const res = try runStep(alloc, &j, &guard, opts, deps, plan.model, plan.max_concurrency, si, step, prev_agg, &total_in, &total_out);
+        const res = switch (step.kind) {
+            .agent, .parallel => try runAgentOrParallelStep(&ectx, plan.max_concurrency, si, step, prev_agg),
+            .pipeline => try runPipelineStep(&ectx, plan.max_concurrency, si, step, prev_agg),
+            .verify => try runVerifyStep(&ectx, plan.max_concurrency, si, step, prev_agg),
+            .human => try runHumanStep(&ectx, si, step, prev_agg),
+        };
         switch (res) {
             .ok => |agg| {
                 alloc.free(prev_agg);
@@ -818,7 +1768,16 @@ pub fn runWorkflow(alloc: std.mem.Allocator, io: std.Io, plan_json: []const u8, 
             },
             .failed => |msg| {
                 defer alloc.free(msg);
-                return runFail(alloc, run_id_str, steps_completed, steps_total, j.cache_hits, total_in, total_out, msg);
+                return runFail(
+                    alloc,
+                    run_id_str,
+                    steps_completed,
+                    steps_total,
+                    j.cache_hits, // all journal access for agent/parallel joined; pipeline/verify done here
+                    ectx.total_in.load(.monotonic),
+                    ectx.total_out.load(.monotonic),
+                    msg,
+                );
             },
         }
     }
@@ -834,11 +1793,10 @@ pub fn runWorkflow(alloc: std.mem.Allocator, io: std.Io, plan_json: []const u8, 
         .steps_completed = steps_completed,
         .steps_total = steps_total,
         .cache_hits = j.cache_hits,
-        .input_tokens = total_in,
-        .output_tokens = total_out,
+        .input_tokens = ectx.total_in.load(.monotonic),
+        .output_tokens = ectx.total_out.load(.monotonic),
     };
 }
-
 // ═══════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════
@@ -1583,4 +2541,377 @@ test "progress events are emitted in deterministic task order" {
     try std.testing.expectEqualStrings("z1", done_labels.items[0]);
     try std.testing.expectEqualStrings("z2", done_labels.items[1]);
     try std.testing.expectEqualStrings("z3", done_labels.items[2]);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// New-kind tests: pipeline, verify, human, session
+// ═══════════════════════════════════════════════════════════════════════
+
+test "substituteTokens handles multiple keys without rescanning replacements" {
+    const alloc = std.testing.allocator;
+    const out = try substituteTokens(alloc, "{{item}}|{{prev}}|{{unknown}}|{{item}}", &.{
+        .{ .key = "item", .val = "A-{{prev}}" },
+        .{ .key = "prev", .val = "P" },
+    });
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("A-{{prev}}|P|{{unknown}}|A-{{prev}}", out);
+}
+
+test "plan validation rejects malformed pipeline verify human and session fields with zero calls" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+    var m = makeMock(io, alloc);
+    defer {
+        freeMockModels(&m);
+        m.deinit();
+    }
+    const cases = [_][]const u8{
+        "{\"steps\":[{\"kind\":\"pipeline\",\"title\":\"p\",\"items\":[],\"stages\":[{\"id\":\"s\",\"prompt\":\"x\"}]}]}",
+        "{\"steps\":[{\"kind\":\"pipeline\",\"title\":\"p\",\"items\":[\"a\"],\"stages\":[]}]}",
+        "{\"steps\":[{\"kind\":\"pipeline\",\"title\":\"p\",\"items\":[\"a\"],\"stages\":[{\"id\":\"s\",\"prompt\":\"1\"},{\"id\":\"s\",\"prompt\":\"2\"}]}]}",
+        "{\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"rubric\",\"reviewers\":[]}]}",
+        "{\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"rubric\",\"reviewers\":[{\"id\":\"r\",\"prompt\":\"p\"},{\"id\":\"r\",\"prompt\":\"q\"}]}]}",
+        "{\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"rubric\",\"threshold\":1.5,\"reviewers\":[{\"id\":\"r\",\"prompt\":\"p\"}]}]}",
+        "{\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"rubric\",\"max_rework\":6,\"reviewers\":[{\"id\":\"r\",\"prompt\":\"p\"}]}]}",
+        "{\"steps\":[{\"kind\":\"human\",\"id\":\"h\",\"prompt\":\"\"}]}",
+        "{\"steps\":[{\"kind\":\"human\",\"prompt\":\"hi\"}]}",
+        "{\"steps\":[{\"kind\":\"agent\",\"id\":\"a\",\"session\":\"\",\"prompt\":\"x\"}]}",
+    };
+    for (cases) |cj| {
+        var s = try runWorkflow(alloc, io, cj, .{ .state_dir = dir, .run_id = "val2" }, .{ .worker_fn = mockWorker, .worker_ctx = &m });
+        defer s.deinit(alloc);
+        try std.testing.expect(!s.success);
+        try std.testing.expect(s.error_msg != null and std.mem.indexOf(u8, s.error_msg.?, "Plan invalid") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), m.callCount());
+}
+
+const PipeMock = struct {
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    events: std.ArrayList(struct { label: []u8, start_ms: i64, end_ms: i64 }) = .empty,
+    t0: i64,
+    fail_item: ?[]const u8 = null,
+
+    fn deinit(self: *PipeMock) void {
+        for (self.events.items) |e| self.alloc.free(e.label);
+        self.events.deinit(self.alloc);
+    }
+
+    fn nowRel(self: *PipeMock) i64 {
+        return std.Io.Clock.awake.now(self.io).toMilliseconds() - self.t0;
+    }
+};
+
+fn pipeWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const pm: *PipeMock = @ptrCast(@alignCast(ctx_ptr.?));
+    const start_ms = pm.nowRel();
+    // Stage 1 prompt has "S1::" marker. Slow item sleeps 250ms in stage 1 only.
+    if (std.mem.startsWith(u8, task.prompt, "S1::") and std.mem.indexOf(u8, task.prompt, "slow-item") != null) {
+        sleepMs(pm.io, 250);
+    } else {
+        sleepMs(pm.io, 15);
+    }
+    const end_ms = pm.nowRel();
+
+    pm.mutex.lockUncancelable(pm.io);
+    const lbl = try alloc.dupe(u8, task.prompt);
+    pm.events.append(pm.alloc, .{ .label = lbl, .start_ms = start_ms, .end_ms = end_ms }) catch {};
+    pm.mutex.unlock(pm.io);
+
+    if (pm.fail_item) |fid| {
+        if (std.mem.indexOf(u8, task.prompt, fid) != null) {
+            return .{ .success = false, .output = try alloc.dupe(u8, "item boom"), .input_tokens = 5, .output_tokens = 5 };
+        }
+    }
+    const out = try std.fmt.allocPrint(alloc, "res({s})", .{task.prompt});
+    return .{ .success = true, .output = out, .input_tokens = 10, .output_tokens = 10 };
+}
+
+test "pipeline item B reaches stage 2 before slow item A finishes stage 1 (no barrier)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var pm = PipeMock{ .io = io, .alloc = alloc, .t0 = std.Io.Clock.awake.now(io).toMilliseconds() };
+    defer pm.deinit();
+
+    const plan =
+        \\{"max_concurrency":2,"steps":[
+        \\  {"kind":"pipeline","title":"pipe","items":["slow-item","fast-item"],"stages":[
+        \\    {"id":"s1","prompt":"S1::{{item}}"},
+        \\    {"id":"s2","prompt":"S2::{{item}}::{{prev}}"}
+        \\  ]}
+        \\]}
+    ;
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "pipe-nobarrier" }, .{ .worker_fn = pipeWorker, .worker_ctx = &pm });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expect(std.mem.indexOf(u8, s.final_output, "### slow-item") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.final_output, "### fast-item") != null);
+
+    var slow_s1_end: i64 = -1;
+    var fast_s2_end: i64 = -1;
+    for (pm.events.items) |e| {
+        if (std.mem.eql(u8, e.label, "S1::slow-item")) slow_s1_end = e.end_ms;
+        if (std.mem.startsWith(u8, e.label, "S2::fast-item")) fast_s2_end = e.end_ms;
+    }
+    try std.testing.expect(slow_s1_end > 0 and fast_s2_end > 0);
+    try std.testing.expect(fast_s2_end < slow_s1_end);
+}
+
+test "pipeline failure isolation skips failed item and downstream receives only good item" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var pm = PipeMock{ .io = io, .alloc = alloc, .t0 = std.Io.Clock.awake.now(io).toMilliseconds(), .fail_item = "bad-item" };
+    defer pm.deinit();
+
+    const plan =
+        \\{"max_concurrency":2,"steps":[
+        \\  {"kind":"pipeline","title":"pipe","compact":true,"items":["good-item","bad-item"],"stages":[
+        \\    {"id":"s1","prompt":"S1::{{item}}"}
+        \\  ]},
+        \\  {"kind":"agent","id":"sum","prompt":"Combine:\n{{results}}"}
+        \\]}
+    ;
+    // mockWorker for downstream 'sum' would need same ctx type -> use pipeWorker for all (works fine).
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "pipe-iso" }, .{ .worker_fn = pipeWorker, .worker_ctx = &pm });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expectEqual(@as(usize, 2), s.steps_completed);
+    try std.testing.expect(std.mem.indexOf(u8, s.final_output, "good-item") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.final_output, "bad-item") == null);
+}
+
+const VerifyMock = struct {
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    r1_calls: usize = 0,
+    r2_calls: usize = 0,
+    revise_calls: usize = 0,
+    pass_from_call: usize = 2, // reviewers PASS starting from their Nth call (1-indexed)
+    omit_verdict: bool = false,
+};
+
+fn verifyWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const vm: *VerifyMock = @ptrCast(@alignCast(ctx_ptr.?));
+    vm.mutex.lockUncancelable(vm.io);
+    defer vm.mutex.unlock(vm.io);
+
+    if (std.mem.eql(u8, task.id, "reviser")) {
+        vm.revise_calls += 1;
+        try std.testing.expect(std.mem.indexOf(u8, task.prompt, "Reviewer feedback") != null);
+        return .{ .success = true, .output = try alloc.dupe(u8, "IMPROVED DRAFT v2"), .input_tokens = 10, .output_tokens = 10 };
+    }
+    if (std.mem.eql(u8, task.id, "r1")) vm.r1_calls += 1;
+    if (std.mem.eql(u8, task.id, "r2")) vm.r2_calls += 1;
+    const my_call = if (std.mem.eql(u8, task.id, "r1")) vm.r1_calls else vm.r2_calls;
+
+    const text: []const u8 = if (vm.omit_verdict)
+        "I have some vague thoughts with no verdict at all."
+    else if (my_call < vm.pass_from_call)
+        "Found issues that must be fixed.\nVERDICT: FAIL"
+    else
+        "Looks solid now.\nVERDICT: PASS";
+
+    return .{ .success = true, .output = try alloc.dupe(u8, text), .input_tokens = 10, .output_tokens = 10 };
+}
+
+test "parseVerdict handles bold, case-insensitive, last-line fallback, and undecided" {
+    try std.testing.expectEqual(@as(?bool, true), parseVerdict("Analysis...\n**VERDICT: PASS**"));
+    try std.testing.expectEqual(@as(?bool, false), parseVerdict("analysis\nverdict: fail"));
+    try std.testing.expectEqual(@as(?bool, true), parseVerdict("All good\nPASS"));
+    try std.testing.expectEqual(@as(?bool, false), parseVerdict("Bad\nFAIL"));
+    try std.testing.expectEqual(@as(?bool, null), parseVerdict("I am unsure and provide no verdict."));
+    try std.testing.expectEqual(@as(?bool, null), parseVerdict(""));
+}
+
+test "verify passes immediately when reviewers return PASS and runs no reviser" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var vm = VerifyMock{ .io = io, .alloc = alloc, .pass_from_call = 1 };
+    const plan =
+        \\{"steps":[
+        \\  {"kind":"agent","id":"d","prompt":"draft"},
+        \\  {"kind":"verify","title":"gate","prompt":"Be good","reviewers":[
+        \\    {"id":"r1","prompt":"Review {{target}}"},
+        \\    {"id":"r2","prompt":"Review {{target}}"}
+        \\  ],"max_rework":2}
+        \\]}
+    ;
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "v-pass1" }, .{ .worker_fn = struct {
+        fn w(ctx: ?*anyopaque, a: std.mem.Allocator, t: TaskSpec) anyerror!TaskOutcome {
+            if (std.mem.eql(u8, t.id, "d")) return .{ .success = true, .output = try a.dupe(u8, "DRAFT0"), .input_tokens = 5, .output_tokens = 5 };
+            return verifyWorker(ctx, a, t);
+        }
+    }.w, .worker_ctx = &vm });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expectEqualStrings("DRAFT0", s.final_output);
+    try std.testing.expectEqual(@as(usize, 0), vm.revise_calls);
+    try std.testing.expectEqual(@as(usize, 1), vm.r1_calls);
+}
+
+test "verify reworks with feedback on FAIL then passes, and undecided never passes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var vm = VerifyMock{ .io = io, .alloc = alloc, .pass_from_call = 2 };
+    const plan =
+        \\{"steps":[
+        \\  {"kind":"verify","title":"gate","prompt":"Goal X","target":"INITIAL DRAFT","reviewers":[
+        \\    {"id":"r1","prompt":"Review {{target}}"},
+        \\    {"id":"r2","prompt":"Review {{target}}"}
+        \\  ],"threshold":1.0,"max_rework":3}
+        \\]}
+    ;
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "v-rework" }, .{ .worker_fn = verifyWorker, .worker_ctx = &vm });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expectEqualStrings("IMPROVED DRAFT v2", s.final_output);
+    try std.testing.expectEqual(@as(usize, 1), vm.revise_calls);
+    try std.testing.expectEqual(@as(usize, 2), vm.r1_calls);
+
+    // Undecided reviewer with strict=true and max_rework=0 must fail the run, never pass.
+    var vm2 = VerifyMock{ .io = io, .alloc = alloc, .omit_verdict = true };
+    const plan2 =
+        \\{"steps":[{"kind":"verify","title":"gate2","prompt":"Goal","reviewers":[{"id":"r1","prompt":"Review {{target}}"}],"strict":true,"max_rework":0}]}
+    ;
+    var s2 = try runWorkflow(alloc, io, plan2, .{ .state_dir = dir, .run_id = "v-undecided" }, .{ .worker_fn = verifyWorker, .worker_ctx = &vm2 });
+    defer s2.deinit(alloc);
+    try std.testing.expect(!s2.success);
+    try std.testing.expect(s2.error_msg != null and std.mem.indexOf(u8, s2.error_msg.?, "UNDECIDED") != null);
+}
+
+const SessionMock = struct {
+    mutex: std.Io.Mutex = .init,
+    io: std.Io,
+    calls: usize = 0,
+    turn2_saw_turn1: bool = false,
+};
+
+fn sessionWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const sm: *SessionMock = @ptrCast(@alignCast(ctx_ptr.?));
+    sm.mutex.lockUncancelable(sm.io);
+    defer sm.mutex.unlock(sm.io);
+    sm.calls += 1;
+    if (task.history) |h| {
+        if (std.mem.indexOf(u8, h, "ANSWER-TURN-1") != null) sm.turn2_saw_turn1 = true;
+    }
+    const out_text = if (sm.calls == 1) "ANSWER-TURN-1" else "ANSWER-TURN-2";
+    const out = try alloc.dupe(u8, out_text);
+    const hist = try std.fmt.allocPrint(alloc, "[{{\"role\":\"user\",\"content\":\"{s}\"}},{{\"role\":\"assistant\",\"content\":\"{s}\"}}]", .{ task.prompt, out_text });
+    return .{ .success = true, .output = out, .history = hist, .input_tokens = 12, .output_tokens = 8 };
+}
+
+test "session reuses prior turn history across steps and replays cleanly from journal cache" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var sm = SessionMock{ .io = io };
+    const plan =
+        \\{"steps":[
+        \\  {"kind":"agent","id":"t1","prompt":"first question","session":"writer"},
+        \\  {"kind":"agent","id":"t2","prompt":"follow-up question","session":"writer"}
+        \\]}
+    ;
+    var s1 = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "sess-run" }, .{ .worker_fn = sessionWorker, .worker_ctx = &sm });
+    defer s1.deinit(alloc);
+    try std.testing.expect(s1.success);
+    try std.testing.expectEqual(@as(usize, 2), sm.calls);
+    try std.testing.expect(sm.turn2_saw_turn1);
+    try std.testing.expectEqualStrings("ANSWER-TURN-2", s1.final_output);
+
+    // Resume identical plan: zero worker calls, both from journal cache.
+    var sm2 = SessionMock{ .io = io };
+    var s2 = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "sess-run" }, .{ .worker_fn = sessionWorker, .worker_ctx = &sm2 });
+    defer s2.deinit(alloc);
+    try std.testing.expect(s2.success);
+    try std.testing.expectEqual(@as(usize, 0), sm2.calls);
+    try std.testing.expectEqual(@as(usize, 2), s2.cache_hits);
+    try std.testing.expectEqualStrings("ANSWER-TURN-2", s2.final_output);
+}
+
+const HumanMock = struct {
+    calls: usize = 0,
+};
+
+fn fakeHuman(ctx_ptr: ?*anyopaque, question: []const u8, alloc: std.mem.Allocator) anyerror!?[]u8 {
+    const hm: *HumanMock = @ptrCast(@alignCast(ctx_ptr.?));
+    hm.calls += 1;
+    try std.testing.expect(std.mem.indexOf(u8, question, "Approve this?") != null and std.mem.indexOf(u8, question, "OUT[d:") != null);
+    return try alloc.dupe(u8, "approved by human");
+}
+
+test "human step invokes handler once then replays from journal, and fails clearly without handler" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    const plan =
+        \\{"steps":[
+        \\  {"kind":"agent","id":"d","prompt":"draft"},
+        \\  {"kind":"human","id":"approve","prompt":"Approve this?\n{{prev}}"},
+        \\  {"kind":"agent","id":"final","prompt":"Final based on {{prev}}"}
+        \\]}
+    ;
+    var m = makeMock(io, alloc);
+    defer {
+        freeMockModels(&m);
+        m.deinit();
+    }
+    var hm = HumanMock{};
+    var s1 = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "human-1", .human_handler = fakeHuman, .human_ctx = &hm }, .{ .worker_fn = mockWorker, .worker_ctx = &m });
+    defer s1.deinit(alloc);
+    try std.testing.expect(s1.success);
+    try std.testing.expectEqual(@as(usize, 1), hm.calls);
+
+    // Resume: handler not called again.
+    var hm2 = HumanMock{};
+    var m2 = makeMock(io, alloc);
+    defer {
+        freeMockModels(&m2);
+        m2.deinit();
+    }
+    var s2 = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "human-1", .human_handler = fakeHuman, .human_ctx = &hm2 }, .{ .worker_fn = mockWorker, .worker_ctx = &m2 });
+    defer s2.deinit(alloc);
+    try std.testing.expect(s2.success);
+    try std.testing.expectEqual(@as(usize, 0), hm2.calls);
+    try std.testing.expectEqual(@as(usize, 0), m2.callCount());
+
+    // Non-interactive (no handler): fails cleanly with helpful error.
+    var s3 = try runWorkflow(alloc, io, "{\"steps\":[{\"kind\":\"human\",\"id\":\"ask\",\"prompt\":\"OK?\"}]}", .{ .state_dir = dir, .run_id = "human-ni" }, .{ .worker_fn = mockWorker, .worker_ctx = &m2 });
+    defer s3.deinit(alloc);
+    try std.testing.expect(!s3.success);
+    try std.testing.expect(s3.error_msg != null and std.mem.indexOf(u8, s3.error_msg.?, "interactive") != null);
 }

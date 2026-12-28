@@ -167,7 +167,8 @@ comptime {
 
 - **There are no tests in `tests/`** — that directory is empty.
 - All tests are **inline** inside the source files they validate, using `test "description" { ... }`.
-- `src/test_runner.zig` imports every module that contains inline tests so that `zig build test` discovers them.
+- `src/test_runner.zig` registers every module inside its `test { ... }` block via `_ = @import("...");` so that `zig build test` discovers them.
+- `build.zig` sets `test_run.stdio = .inherit` for the test step — do NOT revert to `.zig_test`: Zig 0.17.1's maker `--listen=-` IPC mode deadlocks (`__ulock_wait2`) when running ~500 tests.
 
 ### Adding New Tests
 
@@ -262,11 +263,17 @@ Before destructive tool operations, the workspace is snapshotted in a hidden git
 
 Deterministic multi-agent orchestration (inspired by jiuwenswarm SwarmFlow: control flow stays in code, not ad-hoc agent messaging):
 
-- `swarm` tool (available in both inline shell and `zeepseek ask`): accepts `template` + `vars` OR a custom `plan` JSON (`{name, budget_tokens, max_concurrency, steps:[{kind:"parallel"|"agent", ...}]}`), plus optional `budget_tokens`, `run_id`, `resume`.
-- Execution semantics: parallel steps spawn bounded threads (`max_concurrency` 1..16, per-step fan-out cap 32); a failing task is isolated (omitted by `compact` default) and never cancels siblings. Prompts support `{{results}}` / `{{prev}}` substitution from the prior step. Only the final step's deliverable (`final_output`) is returned to the caller.
-- Journal & resume: each run writes `~/.zeepseek/swarm_runs/<run_id>/journal.jsonl`. Node cache keys are deterministic plan positions (`s<step>:<id>` / `s<step>:p<i>:<task_id>`) + input hash `sig` (computed after `{{results}}` substitution). On resume with the same `run_id`, cached nodes skip model calls; changed prompts or changed upstream outputs only recompute affected downstream nodes.
+- `swarm` tool (available in both inline shell and `zeepseek ask`): accepts `template` + `vars` OR a custom `plan` JSON (`{name, budget_tokens, max_concurrency, steps:[...]}`), plus optional `budget_tokens`, `run_id`, `resume`.
+- Step kinds (5):
+  - `agent`: `{kind, id, title?, prompt, session?}`. With `session` (non-empty label), multi-turn history is shared across steps with the same label (history JSON array passed via `TaskSpec.history` → `profile_runner` `RunOptions.history_in`, and returned via `TaskOutcome.history`, persisted in journal).
+  - `parallel`: `{kind, title, compact?, tasks:[{id, prompt, model?, profile?, session?}]}` (1..32 tasks). Bounded threads (`max_concurrency` 1..16); a failing task is isolated (`compact` default omits failures) and never cancels siblings.
+  - `pipeline`: `{kind, title, items:[str] (1..32), stages:[{id, prompt, model?}] (1..8), compact?}` — item-major fan-out with NO barrier between stages: each item independently flows through all stages while sibling items are still on earlier stages. Stage prompts use `{{item}}` (current item), `{{prev}}` (prior stage output; first stage = prior step deliverable), `{{results}}` (prior step deliverable). Item failure only drops that item (step fails only if ALL items fail or budget/stop gate trips).
+  - `verify`: `{kind, title, prompt (rubric), target? (default "{{prev}}"), reviewers:[{id, prompt}] (1..16), threshold? (0..1, default 1.0), max_rework? (0..5, default 2), strict? (default false), revise_prompt?, model?}` — parallel reviewers review `{{target}}` and end with `VERDICT: PASS` / `VERDICT: FAIL`. A pass requires `pass_fraction >= threshold` AND zero failed/undecided reviewers (missing verdict or reviewer error never counts as pass). On fail, a reviser call uses `{{goal}}`/`{{draft}}`/`{{feedback}}` (or default prompt) to revise `draft`, bounded by `max_rework`. After `max_rework` without passing: fails if `strict` else returns best draft.
+  - `human`: `{kind, id, title?, prompt}` — interactive HITL step; substitutes `{{prev}}`, asks via `RunOptions.human_handler` (wired in interactive shell via `shell.interactiveHumanPrompt` + `swarm_bridge.setHumanPromptFn`), and journals the answer. In non-interactive mode (`ask` / `human_handler == null`) fails cleanly with an explanatory error. Prompts across all kinds support `{{results}}` / `{{prev}}` for prior step deliverable. Only the final step's deliverable (`final_output`) is returned to the caller.
+- Journal & resume: each run writes `~/.zeepseek/swarm_runs/<run_id>/journal.jsonl`. Node cache keys are deterministic plan positions (`s<step>:<id>`, `s<step>:p<i>:<task_id>`, `s<step>:pipe<item>:st<stage>`, `s<step>:v<round>:r<idx>:<rev_id>`, `s<step>:h:<id>`) + input hash `sig` (after substitution; session turns also bind history hash and item index/hash). `Journal` file/map access is serialized via `ExecCtx.journal_mutex` when worker threads (pipeline) write; main-thread steps access it after thread joins. On resume with the same `run_id`, cached nodes (including human answers and session history) replay without new model calls.
 - Two-level budgets: session (`BudgetLedger`) and workflow (`budget_tokens`) ledgers checked at call entry; already-paid finished calls are still journaled and charged. Budget exhaustion returns top token-consuming phases and the `run_id` for resume.
-- Inline shell slash command: `/swarm` lists templates; `/swarm <template> <scope-or-topic>` runs a template directly and prints the deliverable into scrollback. Progress lines go to stderr so `ask --json` stdout remains pure JSON.
+- Built-in templates (7): `code-review`, `research`, `module-audit`, `feature-design`, `quick-scan` (`scope`/`topic`), `batch-audit` (`scope` = comma-separated file list → `pipeline` + synthesis), `verified-design` (`topic` → session `agent` + 3-reviewer `verify` gate).
+- Inline shell slash command: `/swarm` lists templates; `/swarm <template> <scope-or-topic>` runs a template directly and prints the deliverable into scrollback. Type-ahead keys typed during streaming are queued (`Shell.queued_keys`) rather than dropped. Progress lines go to stderr so `ask --json` stdout remains pure JSON.
 
 ## Key Commands Inside the App
 
@@ -328,8 +335,8 @@ Additional tools wired into `ask` via `cli_bridge.installAskCapabilities` (TUI d
 | `src/cli/chat_stream.zig` | Streaming SSE client with `tools` enabled (`streamChat`, `SseAccumulator`) |
 | `src/cli/line_editor.zig` | Raw-mode single-line editor + `RawMode` termios guard |
 | `src/swarm/journal.zig` | Swarm WAL replay cache (`Journal`, JSONL) + two-level `BudgetGuard`/`BudgetLedger` with phase token stats |
-| `src/swarm/engine.zig` | Deterministic multi-agent workflow engine (`parallel`/`agent` steps, failure isolation, fan-out & budget gates, resume cache) |
-| `src/swarm/templates.zig` | Built-in workflow plan templates (`code-review`, `research`, `module-audit`, `feature-design`, `quick-scan`) |
+| `src/swarm/engine.zig` | Deterministic multi-agent workflow engine (`agent`/`parallel`/`pipeline`/`verify`/`human` steps, sessions, failure isolation, budget gates, resume cache) |
+| `src/swarm/templates.zig` | Built-in workflow plan templates (5 classic + `batch-audit` + `verified-design`) and `validatePlanShape` |
 | `src/swarm_bridge.zig` | Connects `engine` workers to `profile_runner`, exposes `swarm` tool |
 | `src/cli/ask.zig` + `src/cli_bridge.zig` | Non-interactive agent loop and bridges to tools/reviewer |
 | `src/utils/project_instructions.zig`, `src/utils/permission_rules.zig`, `src/utils/action_reviewer.zig` | Project AGENTS.md loading, permission rule engine, model safety review |

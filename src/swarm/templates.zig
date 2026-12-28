@@ -2,7 +2,8 @@
 //!
 //! Standalone (pure `std`) JSON plan builder compatible with `src/swarm/engine.zig`.
 //! Template placeholders like `{{scope}}` / `{{topic}}` are substituted once at build
-//! time; `{{results}}` is intentionally preserved for the engine's prior-step substitution.
+//! time; engine-owned tokens (`{{results}}`, `{{prev}}`, `{{item}}`, `{{target}}`,
+//! `{{goal}}`, `{{draft}}`, `{{feedback}}`) are intentionally preserved.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,6 +28,16 @@ const TaskDef = struct {
     prompt: []const u8,
 };
 
+const StageDef = struct {
+    id: []const u8,
+    prompt: []const u8,
+};
+
+const ReviewerDef = struct {
+    id: []const u8,
+    prompt: []const u8,
+};
+
 const StepDef = union(enum) {
     parallel: struct {
         title: []const u8,
@@ -34,6 +45,28 @@ const StepDef = union(enum) {
         tasks: []const TaskDef,
     },
     agent: struct {
+        id: []const u8,
+        title: []const u8,
+        prompt: []const u8,
+        session: ?[]const u8 = null,
+    },
+    pipeline: struct {
+        title: []const u8,
+        compact: bool = true,
+        items: ?[]const []const u8 = null,
+        stages: []const StageDef,
+    },
+    verify: struct {
+        title: []const u8,
+        prompt: []const u8,
+        target: ?[]const u8 = null,
+        reviewers: []const ReviewerDef,
+        threshold: f64 = 1.0,
+        max_rework: u32 = 2,
+        strict: bool = false,
+        revise_prompt: ?[]const u8 = null,
+    },
+    human: struct {
         id: []const u8,
         title: []const u8,
         prompt: []const u8,
@@ -309,6 +342,104 @@ const quick_scan_steps = [_]StepDef{
     } },
 };
 
+const batch_audit_stages = [_]StageDef{
+    .{
+        .id = "audit",
+        .prompt = "Role: Per-Item Code Auditor.\n" ++
+            READONLY_RULES ++
+            "Audit target `{{item}}` (part of overall scope `{{scope}}`) for correctness bugs, security vulnerabilities, resource leaks/handle lifetime bugs, and memory-safety issues (allocator mismatch, use-after-free, buffer bounds, integer overflow, missing `errdefer`/`defer`).\n" ++
+            "Read the actual code of `{{item}}` with read-only tools before making claims. For every finding cite exact `file:line`, severity (`high` | `med` | `low`), a concrete failure scenario, and a specific fix (what code to change and how). Order findings by severity.\n" ++
+            "If `{{item}}` is clean, output `No significant issues found` (optionally with one line on what you checked).\n" ++
+            "Extra focus from caller (apply if non-empty, ignore if blank): {{extra_focus}}",
+    },
+    .{
+        .id = "cross-check",
+        .prompt = "Role: Skeptical Cross-Checker.\n" ++
+            READONLY_RULES ++
+            "Below are the audit findings for target `{{item}}` (overall scope `{{scope}}`):\n" ++
+            "{{prev}}\n\n" ++
+            "Verify and challenge every claim in those findings against the real code of `{{item}}` using read-only tools. Drop unfounded or speculative claims that lack concrete code evidence, correct wrong `file:line` citations or severities, and actively check for missed edge cases (error paths, boundary inputs, cleanup on early return).\n" ++
+            "Output a concise validated finding list for `{{item}}` only: `[severity high|med|low] file:line — issue and concrete fix`. If nothing survives validation, output `No significant issues found`.",
+    },
+};
+
+const batch_audit_steps = [_]StepDef{
+    .{ .pipeline = .{
+        .title = "pipeline-audit",
+        .compact = true,
+        .stages = &batch_audit_stages,
+    } },
+    .{ .agent = .{
+        .id = "synthesis",
+        .title = "audit-synthesis",
+        .prompt = "Role: Cross-Item Audit Synthesis Lead.\n" ++
+            "Below are the validated per-item audit reports for scope `{{scope}}`:\n" ++
+            "{{results}}\n\n" ++
+            "Consolidate them into ONE prioritized cross-item remediation report in Markdown. Do NOT edit any files — report only.\n\n" ++
+            "Instructions:\n" ++
+            "1. Deduplicate cross-file root causes (shared helpers, repeated ownership or error-handling patterns) and group affected locations under each root cause.\n" ++
+            "2. Drop anything lacking concrete `file:line` evidence and preserve severity (`high` | `med` | `low`).\n" ++
+            "3. Order the fix plan by dependency and risk so foundational fixes land first.\n" ++
+            "4. Suggest verification commands (build/test commands) that actually exist in this repository (check `build.zig` / docs if needed).\n\n" ++
+            "Use these sections:\n" ++
+            "## Executive Summary\n" ++
+            "## Prioritized Findings by Root Cause\n" ++
+            "## Ordered Fix Plan\n" ++
+            "## Verification Commands",
+    } },
+};
+
+const verified_design_reviewers = [_]ReviewerDef{
+    .{
+        .id = "completeness",
+        .prompt = "Role: Completeness Reviewer.\n" ++
+            "Review the draft deliverable in {{target}} for topic `{{topic}}` (language: {{language}}).\n" ++
+            "Evaluate completeness against the goal/rubric: coverage of all required sub-questions, missing components or edge cases, unaddressed requirements, and unfinished sections. Cite concrete deficiencies (quote or reference specific parts of the draft).\n" ++
+            "End with a line containing exactly `VERDICT: PASS` (only if the draft is solid and complete) or `VERDICT: FAIL` (if substantive changes are needed).",
+    },
+    .{
+        .id = "evidence",
+        .prompt = "Role: Evidence & Grounding Reviewer.\n" ++
+            READONLY_RULES ++
+            "Review the draft deliverable in {{target}} for topic `{{topic}}` (language: {{language}}).\n" ++
+            "Check evidence quality and factual grounding: hallucinated files, paths, symbols, APIs, flags, or benchmark numbers; unsupported assumptions stated as fact; claims about the codebase that contradict real code. Verify suspicious repo references with read-only tools and cite concrete deficiencies with `file:line` evidence.\n" ++
+            "End with a line containing exactly `VERDICT: PASS` (only if the draft is solid and complete) or `VERDICT: FAIL` (if substantive changes are needed).",
+    },
+    .{
+        .id = "practicality",
+        .prompt = "Role: Practicality & Trade-offs Reviewer.\n" ++
+            "Review the draft deliverable in {{target}} for topic `{{topic}}` (language: {{language}}).\n" ++
+            "Assess practicality and decision quality: are trade-offs analyzed honestly against alternatives, are steps concrete and actionable in dependency order, are complexity/cost/risk estimates realistic, and can an engineer execute the plan without hidden blockers? Cite concrete deficiencies.\n" ++
+            "End with a line containing exactly `VERDICT: PASS` (only if the draft is solid and complete) or `VERDICT: FAIL` (if substantive changes are needed).",
+    },
+};
+
+const verified_design_steps = [_]StepDef{
+    .{ .agent = .{
+        .id = "draft",
+        .title = "initial-draft",
+        .session = "design-session",
+        .prompt = "Role: Principal Designer & Problem Solver.\n" ++
+            "Produce a thorough first-draft design/answer for topic `{{topic}}` in {{language}} (keep technical identifiers and code in original form).\n" ++
+            "You may inspect the repository read-only with `file_read`, `grep`, and `glob` to ground your proposal in real modules and conventions. Do NOT edit, create, or delete files.\n" ++
+            "Requirements: concrete structure (clear headings), explicit design choices and interfaces, honest trade-offs versus at least one alternative, risks and mitigations, and actionable implementation or execution steps grounded in verified facts. Never invent files or APIs.\n" ++
+            "Extra focus from caller (apply if non-empty, ignore if blank): {{extra_focus}}",
+    } },
+    .{ .verify = .{
+        .title = "quality-gate",
+        .prompt = "Deliver a concrete, evidence-grounded, and complete design/answer for `{{topic}}` in {{language}}. It must cover all aspects of the topic, present explicit trade-offs against alternatives, give actionable steps in a sensible order, and contain no hallucinated files, symbols, or APIs (all repo references verified).",
+        .reviewers = &verified_design_reviewers,
+        .threshold = 1.0,
+        .max_rework = 2,
+        .strict = false,
+        .revise_prompt = "You are revising a draft deliverable to pass a strict quality gate.\n" ++
+            "Goal / quality rubric:\n{{goal}}\n\n" ++
+            "Current draft:\n{{draft}}\n\n" ++
+            "Reviewer feedback that MUST all be addressed:\n{{feedback}}\n\n" ++
+            "Improve the draft for goal `{{topic}}` by addressing ALL reviewer feedback thoroughly without dropping correct existing content. Output ONLY the full improved deliverable in {{language}}, with no meta-commentary about the revision process.",
+    } },
+};
+
 const template_defs = [_]TemplateDef{
     .{
         .meta = .{
@@ -360,6 +491,26 @@ const template_defs = [_]TemplateDef{
         .required_var = "scope",
         .steps = &quick_scan_steps,
     },
+    .{
+        .meta = .{
+            .name = "batch-audit",
+            .description = "Per-item pipelined audit (audit stage then skeptical cross-check stage with no barrier between items) followed by cross-item root-cause synthesis. Vars: scope (required: comma-separated file/module list), extra_focus (optional, default \"\").",
+        },
+        .budget_tokens = 200000,
+        .max_concurrency = 4,
+        .required_var = "scope",
+        .steps = &batch_audit_steps,
+    },
+    .{
+        .meta = .{
+            .name = "verified-design",
+            .description = "Drafting agent in a reusable session followed by a 3-reviewer quality-gate verify loop with up to 2 rework rounds. Vars: topic (required), language (optional, default \"English\"), extra_focus (optional, default \"\").",
+        },
+        .budget_tokens = 260000,
+        .max_concurrency = 3,
+        .required_var = "topic",
+        .steps = &verified_design_steps,
+    },
 };
 
 const meta_list: [template_defs.len]TemplateMeta = blk: {
@@ -384,13 +535,32 @@ const OutTask = struct {
     prompt: []const u8,
 };
 
+const OutStage = struct {
+    id: []const u8,
+    prompt: []const u8,
+};
+
+const OutReviewer = struct {
+    id: []const u8,
+    prompt: []const u8,
+};
+
 const OutStep = struct {
     kind: []const u8,
     title: []const u8,
     id: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
+    session: ?[]const u8 = null,
     compact: ?bool = null,
     tasks: ?[]const OutTask = null,
+    items: ?[]const []const u8 = null,
+    stages: ?[]const OutStage = null,
+    target: ?[]const u8 = null,
+    reviewers: ?[]const OutReviewer = null,
+    threshold: ?f64 = null,
+    max_rework: ?u32 = null,
+    strict: ?bool = null,
+    revise_prompt: ?[]const u8 = null,
 };
 
 const OutPlan = struct {
@@ -414,8 +584,19 @@ fn defaultForKey(key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Single-pass `{{key}}` substitution: inserted values are never rescanned, and the
-/// engine-owned tokens `{{results}}` / `{{prev}}` are always left untouched.
+const engine_tokens = [_][]const u8{
+    "results", "prev", "item", "target", "goal", "draft", "feedback",
+};
+
+fn isEngineToken(key: []const u8) bool {
+    for (engine_tokens) |tok| {
+        if (std.mem.eql(u8, key, tok)) return true;
+    }
+    return false;
+}
+
+/// Single-pass `{{key}}` substitution: inserted values are never rescanned, and
+/// engine-owned tokens in `engine_tokens` are always left untouched.
 fn substitutePrompt(alloc: Allocator, tmpl: []const u8, vars: []const TemplateVar) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -425,7 +606,7 @@ fn substitutePrompt(alloc: Allocator, tmpl: []const u8, vars: []const TemplateVa
         if (tmpl[i] == '{' and i + 1 < tmpl.len and tmpl[i + 1] == '{') {
             if (std.mem.indexOfPos(u8, tmpl, i + 2, "}}")) |close_idx| {
                 const key = tmpl[i + 2 .. close_idx];
-                if (!std.mem.eql(u8, key, "results") and !std.mem.eql(u8, key, "prev")) {
+                if (!isEngineToken(key)) {
                     const val = lookupVar(vars, key) orelse defaultForKey(key);
                     if (val) |v| {
                         try out.appendSlice(alloc, v);
@@ -485,6 +666,65 @@ pub fn buildPlanJson(alloc: Allocator, name: []const u8, vars: []const TemplateV
                     .id = a.id,
                     .title = a.title,
                     .prompt = try substitutePrompt(arena, a.prompt, vars),
+                    .session = a.session,
+                };
+            },
+            .pipeline => |p| {
+                const items: []const []const u8 = if (p.items) |explicit_items|
+                    explicit_items
+                else blk: {
+                    const scope_val = lookupVar(vars, "scope") orelse return error.MissingVariable;
+                    var parts: std.ArrayList([]const u8) = .empty;
+                    var it = std.mem.splitScalar(u8, scope_val, ',');
+                    while (it.next()) |raw_piece| {
+                        const piece = std.mem.trim(u8, raw_piece, " \t\r\n");
+                        if (piece.len == 0) continue;
+                        try parts.append(arena, piece);
+                    }
+                    if (parts.items.len == 0) return error.MissingVariable;
+                    break :blk try parts.toOwnedSlice(arena);
+                };
+                const out_stages = try arena.alloc(OutStage, p.stages.len);
+                for (p.stages, 0..) |st, s_idx| {
+                    out_stages[s_idx] = .{
+                        .id = st.id,
+                        .prompt = try substitutePrompt(arena, st.prompt, vars),
+                    };
+                }
+                out_steps[idx] = .{
+                    .kind = "pipeline",
+                    .title = p.title,
+                    .compact = p.compact,
+                    .items = items,
+                    .stages = out_stages,
+                };
+            },
+            .verify => |v| {
+                const out_reviewers = try arena.alloc(OutReviewer, v.reviewers.len);
+                for (v.reviewers, 0..) |r, r_idx| {
+                    out_reviewers[r_idx] = .{
+                        .id = r.id,
+                        .prompt = try substitutePrompt(arena, r.prompt, vars),
+                    };
+                }
+                out_steps[idx] = .{
+                    .kind = "verify",
+                    .title = v.title,
+                    .prompt = try substitutePrompt(arena, v.prompt, vars),
+                    .target = if (v.target) |t| try substitutePrompt(arena, t, vars) else null,
+                    .reviewers = out_reviewers,
+                    .threshold = v.threshold,
+                    .max_rework = v.max_rework,
+                    .strict = v.strict,
+                    .revise_prompt = if (v.revise_prompt) |rp| try substitutePrompt(arena, rp, vars) else null,
+                };
+            },
+            .human => |h| {
+                out_steps[idx] = .{
+                    .kind = "human",
+                    .id = h.id,
+                    .title = h.title,
+                    .prompt = try substitutePrompt(arena, h.prompt, vars),
                 };
             },
         }
@@ -513,6 +753,37 @@ fn getPositiveInt(obj: std.json.ObjectMap, key: []const u8) bool {
         .integer => |n| n > 0,
         else => false,
     };
+}
+
+fn hasValidOptionalSession(obj: std.json.ObjectMap) bool {
+    if (obj.get("session")) |sv| {
+        return switch (sv) {
+            .string => |s| s.len > 0,
+            else => false,
+        };
+    }
+    return true;
+}
+
+fn hasOptionalBool(obj: std.json.ObjectMap, key: []const u8) bool {
+    if (obj.get(key)) |v| return v == .bool;
+    return true;
+}
+
+fn checkUniqueNonEmptyIds(comptime noun: []const u8, arr: []const std.json.Value) ?[]const u8 {
+    for (arr, 0..) |val, i| {
+        const obj = switch (val) {
+            .object => |o| o,
+            else => return noun ++ " entry must be an object",
+        };
+        const id = getNonEmptyString(obj, "id") orelse return noun ++ " entry missing non-empty id";
+        for (arr[0..i]) |prev_val| {
+            if (std.mem.eql(u8, prev_val.object.get("id").?.string, id)) {
+                return noun ++ " ids must be unique";
+            }
+        }
+    }
+    return null;
 }
 
 fn failShape(alloc: Allocator, comptime fmt: []const u8, args: anytype) !?[]u8 {
@@ -562,11 +833,8 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
         }
 
         if (std.mem.eql(u8, kind, "parallel")) {
-            if (step.get("compact")) |cv| {
-                switch (cv) {
-                    .bool => {},
-                    else => return failShape(alloc, "steps[{d}].compact must be a boolean", .{s_idx}),
-                }
+            if (!hasOptionalBool(step, "compact")) {
+                return failShape(alloc, "steps[{d}].compact must be a boolean", .{s_idx});
             }
             const tasks_val = step.get("tasks") orelse {
                 return failShape(alloc, "steps[{d}] missing tasks array", .{s_idx});
@@ -592,6 +860,9 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
                 if (getNonEmptyString(task, "prompt") == null) {
                     return failShape(alloc, "steps[{d}].tasks[{d}] missing non-empty prompt", .{ s_idx, t_idx });
                 }
+                if (!hasValidOptionalSession(task)) {
+                    return failShape(alloc, "steps[{d}].tasks[{d}].session must be a non-empty string when present", .{ s_idx, t_idx });
+                }
             }
         } else if (std.mem.eql(u8, kind, "agent")) {
             if (getNonEmptyString(step, "id") == null) {
@@ -600,8 +871,116 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
             if (getNonEmptyString(step, "prompt") == null) {
                 return failShape(alloc, "steps[{d}] (agent) missing non-empty prompt", .{s_idx});
             }
+            if (!hasValidOptionalSession(step)) {
+                return failShape(alloc, "steps[{d}] (agent).session must be a non-empty string when present", .{s_idx});
+            }
+        } else if (std.mem.eql(u8, kind, "pipeline")) {
+            if (!hasOptionalBool(step, "compact")) {
+                return failShape(alloc, "steps[{d}].compact must be a boolean", .{s_idx});
+            }
+            const items_val = step.get("items") orelse {
+                return failShape(alloc, "steps[{d}] (pipeline) missing items array", .{s_idx});
+            };
+            const items = switch (items_val) {
+                .array => |a| a.items,
+                else => return failShape(alloc, "steps[{d}].items must be an array", .{s_idx}),
+            };
+            if (items.len < 1 or items.len > 32) {
+                return failShape(alloc, "steps[{d}].items must have 1..32 items ({d})", .{ s_idx, items.len });
+            }
+            for (items, 0..) |iv, i_idx| {
+                const ok = switch (iv) {
+                    .string => |s| s.len > 0,
+                    else => false,
+                };
+                if (!ok) {
+                    return failShape(alloc, "steps[{d}].items[{d}] must be a non-empty string", .{ s_idx, i_idx });
+                }
+            }
+            const stages_val = step.get("stages") orelse {
+                return failShape(alloc, "steps[{d}] (pipeline) missing stages array", .{s_idx});
+            };
+            const stages = switch (stages_val) {
+                .array => |a| a.items,
+                else => return failShape(alloc, "steps[{d}].stages must be an array", .{s_idx}),
+            };
+            if (stages.len < 1 or stages.len > 8) {
+                return failShape(alloc, "steps[{d}].stages must have 1..8 stages ({d})", .{ s_idx, stages.len });
+            }
+            if (checkUniqueNonEmptyIds("pipeline.stages", stages)) |id_err| {
+                return failShape(alloc, "steps[{d}]: {s}", .{ s_idx, id_err });
+            }
+            for (stages, 0..) |st_val, st_idx| {
+                const st = st_val.object;
+                if (getNonEmptyString(st, "prompt") == null) {
+                    return failShape(alloc, "steps[{d}].stages[{d}] missing non-empty prompt", .{ s_idx, st_idx });
+                }
+                if (st.get("model")) |mv| {
+                    if (mv != .string) return failShape(alloc, "steps[{d}].stages[{d}].model must be a string", .{ s_idx, st_idx });
+                }
+            }
+        } else if (std.mem.eql(u8, kind, "verify")) {
+            if (getNonEmptyString(step, "prompt") == null) {
+                return failShape(alloc, "steps[{d}] (verify) missing non-empty prompt", .{s_idx});
+            }
+            if (step.get("target")) |tv| {
+                switch (tv) {
+                    .string => {},
+                    else => return failShape(alloc, "steps[{d}].target must be a string", .{s_idx}),
+                }
+            }
+            const reviewers_val = step.get("reviewers") orelse {
+                return failShape(alloc, "steps[{d}] (verify) missing reviewers array", .{s_idx});
+            };
+            const reviewers = switch (reviewers_val) {
+                .array => |a| a.items,
+                else => return failShape(alloc, "steps[{d}].reviewers must be an array", .{s_idx}),
+            };
+            if (reviewers.len < 1 or reviewers.len > 16) {
+                return failShape(alloc, "steps[{d}].reviewers must have 1..16 reviewers ({d})", .{ s_idx, reviewers.len });
+            }
+            if (checkUniqueNonEmptyIds("verify.reviewers", reviewers)) |id_err| {
+                return failShape(alloc, "steps[{d}]: {s}", .{ s_idx, id_err });
+            }
+            for (reviewers, 0..) |r_val, r_idx| {
+                const r = r_val.object;
+                if (getNonEmptyString(r, "prompt") == null) {
+                    return failShape(alloc, "steps[{d}].reviewers[{d}] missing non-empty prompt", .{ s_idx, r_idx });
+                }
+            }
+            if (step.get("threshold")) |th| {
+                const num: f64 = switch (th) {
+                    .float => |f| f,
+                    .integer => |n| @floatFromInt(n),
+                    else => return failShape(alloc, "steps[{d}].threshold must be a number in 0..1", .{s_idx}),
+                };
+                if (!(num >= 0.0 and num <= 1.0)) {
+                    return failShape(alloc, "steps[{d}].threshold must be in 0..1", .{s_idx});
+                }
+            }
+            if (step.get("max_rework")) |mr| {
+                switch (mr) {
+                    .integer => |n| if (n < 0 or n > 5) {
+                        return failShape(alloc, "steps[{d}].max_rework must be an integer in 0..5", .{s_idx});
+                    },
+                    else => return failShape(alloc, "steps[{d}].max_rework must be an integer in 0..5", .{s_idx}),
+                }
+            }
+            if (!hasOptionalBool(step, "strict")) {
+                return failShape(alloc, "steps[{d}].strict must be a boolean", .{s_idx});
+            }
+            if (step.get("revise_prompt")) |rp| {
+                if (rp != .string) return failShape(alloc, "steps[{d}].revise_prompt must be a string", .{s_idx});
+            }
+        } else if (std.mem.eql(u8, kind, "human")) {
+            if (getNonEmptyString(step, "id") == null) {
+                return failShape(alloc, "steps[{d}] (human) missing non-empty id", .{s_idx});
+            }
+            if (getNonEmptyString(step, "prompt") == null) {
+                return failShape(alloc, "steps[{d}] (human) missing non-empty prompt", .{s_idx});
+            }
         } else {
-            return failShape(alloc, "steps[{d}] has invalid kind '{s}' (expected parallel or agent)", .{ s_idx, kind });
+            return failShape(alloc, "steps[{d}] has invalid kind '{s}' (expected parallel, agent, pipeline, verify, or human)", .{ s_idx, kind });
         }
     }
 
@@ -631,10 +1010,10 @@ fn findStepPrompt(root: std.json.Value, kind: []const u8) ?[]const u8 {
     return null;
 }
 
-test "list returns five templates and find resolves names" {
+test "list returns seven templates and find resolves names" {
     const items = list();
-    try std.testing.expectEqual(@as(usize, 5), items.len);
-    const expected_names = [_][]const u8{ "code-review", "research", "module-audit", "feature-design", "quick-scan" };
+    try std.testing.expectEqual(@as(usize, 7), items.len);
+    const expected_names = [_][]const u8{ "code-review", "research", "module-audit", "feature-design", "quick-scan", "batch-audit", "verified-design" };
     for (expected_names) |n| {
         const found = find(n) orelse return error.TestExpectedEqual;
         try std.testing.expectEqualStrings(n, found.name);
@@ -968,4 +1347,234 @@ test "validatePlanShape rejects more than 32 parallel tasks" {
     defer alloc.free(ok_json);
     const msg = try validatePlanShape(alloc, ok_json);
     try std.testing.expect(msg == null);
+}
+
+test "batch-audit splits scope into trimmed pipeline items and preserves engine tokens" {
+    const alloc = std.testing.allocator;
+    const json = try buildPlanJson(alloc, "batch-audit", &.{
+        .{ .key = "scope", .value = " src/a.zig, , src/b.zig ,src/c.zig " },
+        .{ .key = "extra_focus", .value = "check allocators" },
+    });
+    defer alloc.free(json);
+
+    var parsed = try expectValidPlanJson(alloc, json);
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("batch-audit", root.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, 200000), root.get("budget_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), root.get("max_concurrency").?.integer);
+
+    const steps = root.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+
+    const pipe = steps[0].object;
+    try std.testing.expectEqualStrings("pipeline", pipe.get("kind").?.string);
+    try std.testing.expectEqualStrings("pipeline-audit", pipe.get("title").?.string);
+    try std.testing.expect(pipe.get("compact").?.bool);
+    const items = pipe.get("items").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqualStrings("src/a.zig", items[0].string);
+    try std.testing.expectEqualStrings("src/b.zig", items[1].string);
+    try std.testing.expectEqualStrings("src/c.zig", items[2].string);
+
+    const stages = pipe.get("stages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), stages.len);
+    try std.testing.expectEqualStrings("audit", stages[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("cross-check", stages[1].object.get("id").?.string);
+
+    const s0_prompt = stages[0].object.get("prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, s0_prompt, "{{item}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s0_prompt, "{{scope}}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s0_prompt, "src/a.zig, , src/b.zig ,src/c.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s0_prompt, "check allocators") != null);
+
+    const s1_prompt = stages[1].object.get("prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, s1_prompt, "{{prev}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s1_prompt, "{{item}}") != null);
+
+    const syn = steps[1].object;
+    try std.testing.expectEqualStrings("agent", syn.get("kind").?.string);
+    try std.testing.expectEqualStrings("synthesis", syn.get("id").?.string);
+    const syn_prompt = syn.get("prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, syn_prompt, "{{results}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, syn_prompt, "Remediation") != null or std.mem.indexOf(u8, syn_prompt, "remediation") != null);
+}
+
+test "batch-audit rejects empty and comma-only scope" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.MissingVariable, buildPlanJson(alloc, "batch-audit", &.{}));
+    for ([_][]const u8{ "", "   ", ",", " , , ", " \t\n ,  , \r " }) |bad_scope| {
+        try std.testing.expectError(error.MissingVariable, buildPlanJson(alloc, "batch-audit", &.{.{ .key = "scope", .value = bad_scope }}));
+    }
+}
+
+test "verified-design builds agent session and 3-reviewer verify quality gate" {
+    const alloc = std.testing.allocator;
+    const json = try buildPlanJson(alloc, "verified-design", &.{.{ .key = "topic", .value = "event-sourced scheduler" }});
+    defer alloc.free(json);
+
+    var parsed = try expectValidPlanJson(alloc, json);
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 260000), root.get("budget_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), root.get("max_concurrency").?.integer);
+
+    const steps = root.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+
+    const draft = steps[0].object;
+    try std.testing.expectEqualStrings("agent", draft.get("kind").?.string);
+    try std.testing.expectEqualStrings("design-session", draft.get("session").?.string);
+    const draft_prompt = draft.get("prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, draft_prompt, "event-sourced scheduler") != null);
+    try std.testing.expect(std.mem.indexOf(u8, draft_prompt, "English") != null);
+    try std.testing.expect(draft.get("session").? == .string);
+
+    const verify = steps[1].object;
+    try std.testing.expectEqualStrings("verify", verify.get("kind").?.string);
+    const reviewers = verify.get("reviewers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), reviewers.len);
+    const expected_ids = [_][]const u8{ "completeness", "evidence", "practicality" };
+    for (reviewers, expected_ids) |rv, expected_id| {
+        try std.testing.expectEqualStrings(expected_id, rv.object.get("id").?.string);
+        const rp = rv.object.get("prompt").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, rp, "{{target}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rp, "VERDICT") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rp, "VERDICT: PASS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rp, "VERDICT: FAIL") != null);
+    }
+
+    const threshold: f64 = switch (verify.get("threshold").?) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(f64, 1.0), threshold);
+    try std.testing.expectEqual(@as(i64, 2), verify.get("max_rework").?.integer);
+    try std.testing.expect(!verify.get("strict").?.bool);
+
+    const revise = verify.get("revise_prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, revise, "{{draft}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "{{goal}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "{{feedback}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "in English") != null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "{{language}}") == null);
+}
+
+test "verified-design substitutes custom language in draft rubric and revise_prompt" {
+    const alloc = std.testing.allocator;
+    const json = try buildPlanJson(alloc, "verified-design", &.{
+        .{ .key = "topic", .value = "plugin sandbox" },
+        .{ .key = "language", .value = "日本語" },
+        .{ .key = "draft", .value = "BAD_DRAFT" },
+        .{ .key = "goal", .value = "BAD_GOAL" },
+        .{ .key = "feedback", .value = "BAD_FEEDBACK" },
+        .{ .key = "target", .value = "BAD_TARGET" },
+    });
+    defer alloc.free(json);
+    var parsed = try expectValidPlanJson(alloc, json);
+    defer parsed.deinit();
+    const steps = parsed.value.object.get("steps").?.array.items;
+    try std.testing.expect(std.mem.indexOf(u8, steps[0].object.get("prompt").?.string, "in 日本語") != null);
+    const verify = steps[1].object;
+    try std.testing.expect(std.mem.indexOf(u8, verify.get("prompt").?.string, "日本語") != null);
+    const revise = verify.get("revise_prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, revise, "in 日本語") != null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "BAD_DRAFT") == null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "BAD_GOAL") == null);
+    try std.testing.expect(std.mem.indexOf(u8, revise, "BAD_FEEDBACK") == null);
+    try std.testing.expect(std.mem.indexOf(u8, verify.get("reviewers").?.array.items[0].object.get("prompt").?.string, "BAD_TARGET") == null);
+}
+
+test "validatePlanShape accepts minimal pipeline verify human and sessions" {
+    const good =
+        \\{"name":"kinds","budget_tokens":1000,"max_concurrency":2,"steps":[
+        \\{"kind":"pipeline","title":"pipe","items":["one","two"],"stages":[{"id":"st1","prompt":"analyze {{item}}"},{"id":"st2","prompt":"critique {{prev}}","model":"m"}]},
+        \\{"kind":"verify","title":"gate","prompt":"rubric","reviewers":[{"id":"r1","prompt":"check {{target}} VERDICT: PASS"}]},
+        \\{"kind":"verify","title":"gate2","prompt":"rubric","target":"{{prev}}","reviewers":[{"id":"r1","prompt":"p"},{"id":"r2","prompt":"p2"}],"threshold":0.5,"max_rework":0,"strict":true,"revise_prompt":"fix {{draft}}"},
+        \\{"kind":"human","id":"approve","title":"Approve?","prompt":"Approve {{prev}}?"},
+        \\{"kind":"agent","id":"a","title":"ag","prompt":"go","session":"sess-1"},
+        \\{"kind":"parallel","title":"par","tasks":[{"id":"t1","prompt":"p","session":"sess-2"}]}]}
+    ;
+    const msg = try validatePlanShape(std.testing.allocator, good);
+    if (msg) |m| {
+        defer std.testing.allocator.free(m);
+        std.debug.print("unexpected shape error: {s}\n", .{m});
+        return error.TestExpectedValidShape;
+    }
+}
+
+test "validatePlanShape rejects malformed pipeline verify human and session shapes" {
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"pipeline","title":"p","items":["a"],"stages":[]}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"pipeline","title":"p","items":[],"stages":[{"id":"s","prompt":"p"}]}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"pipeline","title":"p","items":[""],"stages":[{"id":"s","prompt":"p"}]}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"pipeline","title":"p","items":["a"],"stages":[{"id":"s","prompt":""}]}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"pipeline","title":"p","items":["a"],"stages":[{"id":"s","prompt":"p"},{"id":"s","prompt":"p2"}]}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"verify","title":"v","prompt":"r","reviewers":[]}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"verify","title":"v","prompt":"","reviewers":[{"id":"r","prompt":"p"}]}]}
+    );
+    for ([_][]const u8{ "1.1", "-0.1", "2", "-1.0" }) |bad_th| {
+        const json = try std.fmt.allocPrint(std.testing.allocator,
+            "{{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":1,\"steps\":[{{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"r\",\"threshold\":{s},\"reviewers\":[{{\"id\":\"r\",\"prompt\":\"p\"}}]}}]}}",
+            .{bad_th},
+        );
+        defer std.testing.allocator.free(json);
+        try expectShapeRejected(json);
+    }
+    for ([_][]const u8{ "-1", "6", "1.5", "\"1\"" }) |bad_mr| {
+        const json = try std.fmt.allocPrint(std.testing.allocator,
+            "{{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":1,\"steps\":[{{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"r\",\"max_rework\":{s},\"reviewers\":[{{\"id\":\"r\",\"prompt\":\"p\"}}]}}]}}",
+            .{bad_mr},
+        );
+        defer std.testing.allocator.free(json);
+        try expectShapeRejected(json);
+    }
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"human","id":"h","title":"h","prompt":""}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"human","title":"h","prompt":"ok"}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"human","id":"h","prompt":"ok"}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"agent","id":"a","title":"a","prompt":"p","session":""}]}
+    );
+    try expectShapeRejected(
+        \\{"name":"x","budget_tokens":1000,"max_concurrency":1,"steps":[{"kind":"parallel","title":"p","tasks":[{"id":"t","prompt":"p","session":""}]}]}
+    );
+}
+
+test "substitutePrompt preserves all engine tokens and substitutes vars" {
+    const alloc = std.testing.allocator;
+    const tmpl = "{{scope}}|{{language}}|{{results}}|{{prev}}|{{item}}|{{target}}|{{goal}}|{{draft}}|{{feedback}}";
+    const vars = [_]TemplateVar{
+        .{ .key = "scope", .value = "src" },
+        .{ .key = "results", .value = "BAD" },
+        .{ .key = "prev", .value = "BAD" },
+        .{ .key = "item", .value = "BAD" },
+        .{ .key = "target", .value = "BAD" },
+        .{ .key = "goal", .value = "BAD" },
+        .{ .key = "draft", .value = "BAD" },
+        .{ .key = "feedback", .value = "BAD" },
+    };
+    const out = try substitutePrompt(alloc, tmpl, &vars);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("src|English|{{results}}|{{prev}}|{{item}}|{{target}}|{{goal}}|{{draft}}|{{feedback}}", out);
 }

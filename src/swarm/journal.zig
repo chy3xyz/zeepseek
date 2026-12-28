@@ -209,6 +209,7 @@ const Entry = struct {
     output: []u8,
     input_tokens: u64,
     output_tokens: u64,
+    history: ?[]u8 = null,
 };
 
 const JsonRecord = struct {
@@ -218,10 +219,11 @@ const JsonRecord = struct {
     output: []const u8,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    history: ?[]const u8 = null,
 };
 
-/// Append-only JSONL write-ahead replay cache. Single-threaded access for file
-/// and map operations (engine writes journal on its main thread after joins).
+/// Append-only JSONL write-ahead replay cache. File and map operations are not
+/// internally locked; callers can serialize multi-thread access with an external mutex.
 pub const Journal = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -240,6 +242,7 @@ pub const Journal = struct {
             while (it.next()) |e| {
                 alloc.free(e.key_ptr.*);
                 alloc.free(e.value_ptr.output);
+                if (e.value_ptr.history) |h| alloc.free(h);
             }
             map.deinit();
         }
@@ -288,16 +291,23 @@ pub const Journal = struct {
             out_tok = @intCast(v.integer);
         };
 
+        var hist_copy: ?[]u8 = null;
+        if (obj.get("history")) |hv| {
+            if (hv == .string) hist_copy = try alloc.dupe(u8, hv.string);
+        }
+        errdefer if (hist_copy) |h| alloc.free(h);
+
         const out_copy = try alloc.dupe(u8, out_v.string);
         errdefer alloc.free(out_copy);
         if (map.getEntry(key_v.string)) |existing| {
             // Reuse existing key allocation; replace value strings.
             alloc.free(existing.value_ptr.output);
-            existing.value_ptr.* = .{ .sig = sig, .output = out_copy, .input_tokens = in_tok, .output_tokens = out_tok };
+            if (existing.value_ptr.history) |h| alloc.free(h);
+            existing.value_ptr.* = .{ .sig = sig, .output = out_copy, .input_tokens = in_tok, .output_tokens = out_tok, .history = hist_copy };
         } else {
             const key_copy = try alloc.dupe(u8, key_v.string);
             errdefer alloc.free(key_copy);
-            try map.put(key_copy, .{ .sig = sig, .output = out_copy, .input_tokens = in_tok, .output_tokens = out_tok });
+            try map.put(key_copy, .{ .sig = sig, .output = out_copy, .input_tokens = in_tok, .output_tokens = out_tok, .history = hist_copy });
         }
     }
 
@@ -306,6 +316,7 @@ pub const Journal = struct {
         while (it.next()) |e| {
             self.alloc.free(e.key_ptr.*);
             self.alloc.free(e.value_ptr.output);
+            if (e.value_ptr.history) |h| self.alloc.free(h);
         }
         self.map.deinit();
         self.alloc.free(self.path);
@@ -317,11 +328,19 @@ pub const Journal = struct {
         if (self.map.get(node_key)) |entry| {
             if (entry.sig == sig) {
                 const copy = self.alloc.dupe(u8, entry.output) catch return null;
+                var hist_copy: ?[]u8 = null;
+                if (entry.history) |h| {
+                    hist_copy = self.alloc.dupe(u8, h) catch {
+                        self.alloc.free(copy);
+                        return null;
+                    };
+                }
                 self.cache_hits += 1;
                 return .{
                     .output = copy,
                     .input_tokens = entry.input_tokens,
                     .output_tokens = entry.output_tokens,
+                    .history = hist_copy,
                 };
             }
         }
@@ -339,6 +358,20 @@ pub const Journal = struct {
         input_tokens: u64,
         output_tokens: u64,
     ) !void {
+        return self.recordSuccessWithHistory(node_key, sig, phase, output, input_tokens, output_tokens, null);
+    }
+
+    /// Like `recordSuccess`, also persisting optional conversation `history` JSON.
+    pub fn recordSuccessWithHistory(
+        self: *Journal,
+        node_key: []const u8,
+        sig: u64,
+        phase: ?[]const u8,
+        output: []const u8,
+        input_tokens: u64,
+        output_tokens: u64,
+        history: ?[]const u8,
+    ) !void {
         var hex_buf: [16]u8 = undefined;
         const hex_slice = std.fmt.bufPrint(&hex_buf, "{x:0>16}", .{sig}) catch unreachable;
 
@@ -349,6 +382,7 @@ pub const Journal = struct {
             .output = output,
             .input_tokens = input_tokens,
             .output_tokens = output_tokens,
+            .history = history,
         };
         const line_body = try std.json.Stringify.valueAlloc(self.alloc, rec, .{});
         defer self.alloc.free(line_body);
@@ -363,13 +397,18 @@ pub const Journal = struct {
         // Update in-memory index AFTER durable append.
         const out_copy = try self.alloc.dupe(u8, output);
         errdefer self.alloc.free(out_copy);
+        var hist_copy: ?[]u8 = null;
+        if (history) |h| hist_copy = try self.alloc.dupe(u8, h);
+        errdefer if (hist_copy) |hc| self.alloc.free(hc);
+
         if (self.map.getEntry(node_key)) |existing| {
             self.alloc.free(existing.value_ptr.output);
-            existing.value_ptr.* = .{ .sig = sig, .output = out_copy, .input_tokens = input_tokens, .output_tokens = output_tokens };
+            if (existing.value_ptr.history) |old_h| self.alloc.free(old_h);
+            existing.value_ptr.* = .{ .sig = sig, .output = out_copy, .input_tokens = input_tokens, .output_tokens = output_tokens, .history = hist_copy };
         } else {
             const key_copy = try self.alloc.dupe(u8, node_key);
             errdefer self.alloc.free(key_copy);
-            try self.map.put(key_copy, .{ .sig = sig, .output = out_copy, .input_tokens = input_tokens, .output_tokens = output_tokens });
+            try self.map.put(key_copy, .{ .sig = sig, .output = out_copy, .input_tokens = input_tokens, .output_tokens = output_tokens, .history = hist_copy });
         }
     }
 };
@@ -378,9 +417,11 @@ pub const Cached = struct {
     output: []u8,
     input_tokens: u64,
     output_tokens: u64,
+    history: ?[]u8 = null,
 
     pub fn deinit(self: *Cached, alloc: std.mem.Allocator) void {
         alloc.free(self.output);
+        if (self.history) |h| alloc.free(h);
         self.* = undefined;
     }
 };
@@ -488,4 +529,49 @@ test "BudgetGuard checks session before workflow and tracks top phases" {
     guard.record("write", 500, 200); // session also exceeds 1000 now
     const ex2 = guard.check().?;
     try std.testing.expectEqual(Scope.session, ex2.scope); // session terminal wins
+}
+
+test "Journal recordSuccessWithHistory persists and recordSuccess replaces history cleanly" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+
+    const hist_json = "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"hello\"}]";
+    {
+        var j = try Journal.open(io, alloc, dir);
+        defer j.deinit();
+        try j.recordSuccessWithHistory("node:1", 77, "chat", "out-with-hist", 11, 7, hist_json);
+
+        var hit = j.lookup("node:1", 77).?;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqualStrings("out-with-hist", hit.output);
+        try std.testing.expectEqualStrings(hist_json, hit.history.?);
+    }
+
+    {
+        var j2 = try Journal.open(io, alloc, dir);
+        defer j2.deinit();
+        var hit = j2.lookup("node:1", 77).?;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqualStrings("out-with-hist", hit.output);
+        try std.testing.expectEqualStrings(hist_json, hit.history.?);
+
+        try j2.recordSuccess("node:1", 77, "chat", "replaced-output", 12, 8);
+        var replaced = j2.lookup("node:1", 77).?;
+        defer replaced.deinit(alloc);
+        try std.testing.expectEqualStrings("replaced-output", replaced.output);
+        try std.testing.expect(replaced.history == null);
+    }
+
+    {
+        var j3 = try Journal.open(io, alloc, dir);
+        defer j3.deinit();
+        var hit = j3.lookup("node:1", 77).?;
+        defer hit.deinit(alloc);
+        try std.testing.expectEqualStrings("replaced-output", hit.output);
+        try std.testing.expect(hit.history == null);
+    }
 }

@@ -33,6 +33,7 @@ pub const RunOptions = struct {
     max_steps: usize = 12,
     all_tools_json: []const u8 = "[]",
     history_in: ?[]const u8 = null,
+    max_history_messages: usize = 0,
 };
 
 pub const RunResult = struct {
@@ -267,6 +268,101 @@ fn toolCallField(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     return obj.get(key);
 }
 
+fn historyItemRole(item: std.json.Value) ?[]const u8 {
+    if (item != .object) return null;
+    const rv = item.object.get("role") orelse return null;
+    if (rv != .string) return null;
+    return rv.string;
+}
+
+pub fn sanitizeAndTrimHistory(alloc: std.mem.Allocator, history_json: []const u8, max_messages: usize) !?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, history_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .array) return null;
+
+    var kept: std.ArrayList(std.json.Value) = .empty;
+    defer kept.deinit(alloc);
+    var pending_ids: std.ArrayList([]const u8) = .empty;
+    defer pending_ids.deinit(alloc);
+    var group_open = false;
+    var group_start_idx: usize = 0;
+
+    for (parsed.value.array.items) |item| {
+        const role = historyItemRole(item) orelse continue;
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (group_open) {
+                kept.shrinkRetainingCapacity(group_start_idx);
+                pending_ids.clearRetainingCapacity();
+                group_open = false;
+            }
+            try kept.append(alloc, item);
+            if (item.object.get("tool_calls")) |tcv| {
+                if (tcv == .array and tcv.array.items.len > 0) {
+                    group_start_idx = kept.items.len - 1;
+                    group_open = true;
+                    for (tcv.array.items) |tc| {
+                        if (tc != .object) continue;
+                        const idv = tc.object.get("id") orelse continue;
+                        if (idv == .string and idv.string.len > 0) {
+                            try pending_ids.append(alloc, idv.string);
+                        }
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, role, "tool")) {
+            if (!group_open) continue;
+            const tidv = item.object.get("tool_call_id") orelse continue;
+            if (tidv != .string) continue;
+            var found: ?usize = null;
+            for (pending_ids.items, 0..) |pid, i| {
+                if (std.mem.eql(u8, pid, tidv.string)) {
+                    found = i;
+                    break;
+                }
+            }
+            const idx = found orelse continue;
+            try kept.append(alloc, item);
+            _ = pending_ids.orderedRemove(idx);
+            if (pending_ids.items.len == 0) group_open = false;
+        } else if (std.mem.eql(u8, role, "user")) {
+            if (group_open) {
+                kept.shrinkRetainingCapacity(group_start_idx);
+                pending_ids.clearRetainingCapacity();
+                group_open = false;
+            }
+            try kept.append(alloc, item);
+        }
+    }
+    if (group_open) {
+        kept.shrinkRetainingCapacity(group_start_idx);
+    }
+
+    var slice = kept.items;
+    if (max_messages > 0 and slice.len > max_messages) {
+        var start = slice.len - max_messages;
+        while (start < slice.len) : (start += 1) {
+            const r = historyItemRole(slice[start]) orelse continue;
+            if (std.mem.eql(u8, r, "user")) break;
+        }
+        slice = if (start == slice.len) &.{} else slice[start..];
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '[');
+    for (slice, 0..) |item, i| {
+        if (i != 0) try out.append(alloc, ',');
+        const raw = try std.json.Stringify.valueAlloc(alloc, item, .{});
+        defer alloc.free(raw);
+        try out.appendSlice(alloc, raw);
+    }
+    try out.append(alloc, ']');
+    return try out.toOwnedSlice(alloc);
+}
+
 pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Profile, opts: RunOptions, send_fn: SendFn, exec_tool_fn: ExecToolFn) !RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -279,18 +375,8 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
     var messages: std.ArrayList([]const u8) = .empty;
     try messages.append(arena, try buildMessageJson(arena, "system", system_prompt));
     if (opts.history_in) |hist_in| {
-        const parsed_hist = std.json.parseFromSlice(std.json.Value, arena, hist_in, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{
-                .success = false,
-                .output = try alloc.dupe(u8, "Invalid history_in JSON: expected an array of chat messages"),
-                .steps = 0,
-                .tool_calls = 0,
-                .history = null,
-            },
-        };
-        defer parsed_hist.deinit();
-        if (parsed_hist.value != .array) {
+        const sanitized = try sanitizeAndTrimHistory(arena, hist_in, opts.max_history_messages);
+        const hist_json = sanitized orelse {
             return .{
                 .success = false,
                 .output = try alloc.dupe(u8, "Invalid history_in JSON: expected an array of chat messages"),
@@ -298,12 +384,9 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
                 .tool_calls = 0,
                 .history = null,
             };
-        }
+        };
+        const parsed_hist = try std.json.parseFromSlice(std.json.Value, arena, hist_json, .{});
         for (parsed_hist.value.array.items) |item| {
-            if (item != .object) continue;
-            if (item.object.get("role")) |role_val| {
-                if (role_val == .string and std.mem.eql(u8, role_val.string, "system")) continue;
-            }
             try messages.append(arena, try std.json.Stringify.valueAlloc(arena, item, .{}));
         }
     }
@@ -975,6 +1058,237 @@ test "runWithCallbacks invalid history_in returns failure cleanly" {
 
     try std.testing.expect(!res.success);
     try std.testing.expect(res.history == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "history_in") != null);
+    try std.testing.expectEqual(@as(usize, 0), mock_harness.bodies.items.len);
+}
+
+fn expectHistoryWellFormed(alloc: std.mem.Allocator, json_str: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .array);
+    const items = parsed.value.array.items;
+
+    var i: usize = 0;
+    while (i < items.len) : (i += 1) {
+        const m = items[i];
+        try std.testing.expect(m == .object);
+        const role = m.object.get("role").?.string;
+        try std.testing.expect(!std.mem.eql(u8, role, "system"));
+        if (std.mem.eql(u8, role, "tool")) return error.OrphanToolMessage;
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (m.object.get("tool_calls")) |tcv| {
+                if (tcv == .array and tcv.array.items.len > 0) {
+                    i += 1;
+                    for (tcv.array.items) |tc| {
+                        const id = tc.object.get("id").?.string;
+                        if (i >= items.len) return error.MissingToolResponse;
+                        const tm = items[i];
+                        const trole = tm.object.get("role").?.string;
+                        if (!std.mem.eql(u8, trole, "tool")) return error.MissingToolResponse;
+                        const tid = tm.object.get("tool_call_id").?.string;
+                        if (!std.mem.eql(u8, id, tid)) return error.MismatchedToolResponse;
+                        i += 1;
+                    }
+                    i -= 1;
+                }
+            }
+        }
+    }
+}
+
+test "sanitizeAndTrimHistory drops orphan tool messages and preserves complete tool groups" {
+    const alloc = std.testing.allocator;
+    const input =
+        \\[
+        \\  {"role":"tool","tool_call_id":"orphan0","content":"bad"},
+        \\  {"role":"user","content":"u1"},
+        \\  {"role":"tool","tool_call_id":"orphan1","content":"bad2"},
+        \\  {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"b","arguments":"{}"}}]},
+        \\  {"role":"tool","tool_call_id":"c1","content":"r1"},
+        \\  {"role":"tool","tool_call_id":"c2","content":"r2"},
+        \\  {"role":"assistant","content":"done"},
+        \\  {"role":"tool","tool_call_id":"orphan2","content":"bad3"}
+        \\]
+    ;
+    const out = (try sanitizeAndTrimHistory(alloc, input, 0)).?;
+    defer alloc.free(out);
+    try expectHistoryWellFormed(alloc, out);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 5), items.len);
+    try std.testing.expectEqualStrings("u1", items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("assistant", items[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("c1", items[2].object.get("tool_call_id").?.string);
+    try std.testing.expectEqualStrings("c2", items[3].object.get("tool_call_id").?.string);
+}
+
+test "sanitizeAndTrimHistory drops partial tool groups before user and at end of history" {
+    const alloc = std.testing.allocator;
+    const input =
+        \\[
+        \\  {"role":"user","content":"first"},
+        \\  {"role":"assistant","tool_calls":[{"id":"a1"},{"id":"a2"}]},
+        \\  {"role":"tool","tool_call_id":"a1","content":"partial"},
+        \\  {"role":"user","content":"second"},
+        \\  {"role":"assistant","content":"ok"},
+        \\  {"role":"assistant","tool_calls":[{"id":"b1"},{"id":"b2"}]},
+        \\  {"role":"tool","tool_call_id":"b1","content":"trailing-partial"}
+        \\]
+    ;
+    const out = (try sanitizeAndTrimHistory(alloc, input, 0)).?;
+    defer alloc.free(out);
+    try expectHistoryWellFormed(alloc, out);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqualStrings("first", items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("second", items[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("ok", items[2].object.get("content").?.string);
+}
+
+test "sanitizeAndTrimHistory drops embedded system and unknown or missing roles and non-objects" {
+    const alloc = std.testing.allocator;
+    const input =
+        \\[
+        \\  {"role":"system","content":"injected"},
+        \\  {"role":"developer","content":"dev"},
+        \\  {"role":"function","content":"fn"},
+        \\  {"content":"no-role"},
+        \\  {"role":42,"content":"num-role"},
+        \\  123,
+        \\  "str",
+        \\  {"role":"user","content":"kept"}
+        \\]
+    ;
+    const out = (try sanitizeAndTrimHistory(alloc, input, 0)).?;
+    defer alloc.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    try std.testing.expectEqualStrings("kept", parsed.value.array.items[0].object.get("content").?.string);
+}
+
+test "sanitizeAndTrimHistory max_messages trims at clean user boundaries" {
+    const alloc = std.testing.allocator;
+    const input =
+        \\[
+        \\  {"role":"user","content":"u0"},
+        \\  {"role":"assistant","content":"a0"},
+        \\  {"role":"user","content":"u1"},
+        \\  {"role":"assistant","tool_calls":[{"id":"t1"}]},
+        \\  {"role":"tool","tool_call_id":"t1","content":"r1"},
+        \\  {"role":"assistant","content":"after-t1"},
+        \\  {"role":"user","content":"u2"},
+        \\  {"role":"assistant","content":"a2"}
+        \\]
+    ;
+    const out3 = (try sanitizeAndTrimHistory(alloc, input, 3)).?;
+    defer alloc.free(out3);
+    try expectHistoryWellFormed(alloc, out3);
+    const p3 = try std.json.parseFromSlice(std.json.Value, alloc, out3, .{});
+    defer p3.deinit();
+    try std.testing.expect(p3.value.array.items.len <= 3);
+    try std.testing.expectEqual(@as(usize, 2), p3.value.array.items.len);
+    try std.testing.expectEqualStrings("user", p3.value.array.items[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("u2", p3.value.array.items[0].object.get("content").?.string);
+
+    // Window starting inside a tool group must advance past assistant+tool to next user.
+    const out5 = (try sanitizeAndTrimHistory(alloc, input, 5)).?;
+    defer alloc.free(out5);
+    try expectHistoryWellFormed(alloc, out5);
+    const p5 = try std.json.parseFromSlice(std.json.Value, alloc, out5, .{});
+    defer p5.deinit();
+    try std.testing.expectEqual(@as(usize, 2), p5.value.array.items.len);
+    try std.testing.expectEqualStrings("u2", p5.value.array.items[0].object.get("content").?.string);
+
+    // Window with no user message produces [].
+    const short_in = "[{\"role\":\"user\",\"content\":\"u\"},{\"role\":\"assistant\",\"content\":\"a\"}]";
+    const out_zero = (try sanitizeAndTrimHistory(alloc, short_in, 1)).?;
+    defer alloc.free(out_zero);
+    try std.testing.expectEqualStrings("[]", out_zero);
+}
+
+test "sanitizeAndTrimHistory max_messages zero does not trim" {
+    const alloc = std.testing.allocator;
+    const input = "[{\"role\":\"user\",\"content\":\"u\"},{\"role\":\"assistant\",\"content\":\"a\"}]";
+    const out = (try sanitizeAndTrimHistory(alloc, input, 0)).?;
+    defer alloc.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+}
+
+test "sanitizeAndTrimHistory returns null on invalid or non-array JSON" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try sanitizeAndTrimHistory(alloc, "{bad", 0)) == null);
+    try std.testing.expect((try sanitizeAndTrimHistory(alloc, "{}", 0)) == null);
+    try std.testing.expect((try sanitizeAndTrimHistory(alloc, "\"str\"", 0)) == null);
+    try std.testing.expect((try sanitizeAndTrimHistory(alloc, "null", 0)) == null);
+}
+
+test "runWithCallbacks sanitizes dirty history_in and returns clean history via mockSend" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    mock_harness = .{};
+    defer mock_harness.deinit(alloc);
+
+    try mock_harness.responses.append(alloc, textResp("clean reply"));
+
+    var p = makeTestProfile(null);
+    const dirty =
+        \\[
+        \\  {"role":"tool","tool_call_id":"orphan-start","content":"orphan"},
+        \\  {"role":"user","content":"prior user"},
+        \\  {"role":"assistant","tool_calls":[{"id":"x1"},{"id":"x2"}]},
+        \\  {"role":"tool","tool_call_id":"x1","content":"partial-only"},
+        \\  {"role":"user","content":"next prior user"},
+        \\  {"role":"assistant","tool_calls":[{"id":"y1"}]}
+        \\]
+    ;
+    var res = try runWithCallbacks(alloc, io, &p, .{
+        .task = "fresh task",
+        .api_key = "k",
+        .history_in = dirty,
+        .max_history_messages = 20,
+    }, mockSend, mockExec);
+    defer res.deinit(alloc);
+
+    try std.testing.expect(res.success);
+    try std.testing.expectEqualStrings("clean reply", res.output);
+    try std.testing.expectEqual(@as(usize, 1), mock_harness.bodies.items.len);
+
+    const body_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mock_harness.bodies.items[0], .{});
+    defer body_parsed.deinit();
+    const msgs = body_parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    try std.testing.expectEqualStrings("system", msgs[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("prior user", msgs[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("next prior user", msgs[2].object.get("content").?.string);
+    try std.testing.expectEqualStrings("fresh task", msgs[3].object.get("content").?.string);
+
+    const out_hist = res.history.?;
+    try expectHistoryWellFormed(alloc, out_hist);
+}
+
+test "runWithCallbacks invalid non-array history_in returns friendly failure" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    mock_harness = .{};
+    defer mock_harness.deinit(alloc);
+
+    var p = makeTestProfile(null);
+    var res = try runWithCallbacks(alloc, io, &p, .{
+        .task = "t",
+        .api_key = "k",
+        .history_in = "{}",
+    }, mockSend, mockExec);
+    defer res.deinit(alloc);
+
+    try std.testing.expect(!res.success);
     try std.testing.expect(std.mem.indexOf(u8, res.output, "history_in") != null);
     try std.testing.expectEqual(@as(usize, 0), mock_harness.bodies.items.len);
 }

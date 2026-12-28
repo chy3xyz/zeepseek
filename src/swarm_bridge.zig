@@ -14,44 +14,137 @@ pub const SWARM_TOOL_SCHEMA =
     "{\"type\":\"function\",\"function\":{\"name\":\"swarm\",\"description\":\"Run a deterministic multi-agent workflow (paralle" ++
     "l agents, pipelines, quality-gate verify loops, multi-turn agent sessions, and optional human-in-the-loop step" ++
     "s). Use 'template' with vars for built-in proven flows, or 'plan' for a custom JSON workflow. Completed nodes " ++
-    "are journaled \\u2014 pass run_id from an interrupted run to resume without re-running finished steps.\",\"parame" ++
-    "ters\":{\"type\":\"object\",\"properties\":{\"template\":{\"type\":\"string\",\"enum\":[\"code-review\",\"research\",\"module-audi" ++
-    "t\",\"feature-design\",\"quick-scan\",\"batch-audit\",\"verified-design\"],\"description\":\"Built-in workflow template na" ++
-    "me\"},\"vars\":{\"type\":\"object\",\"description\":\"Template variables (e.g. scope, topic, language, extra_focus, max_" ++
-    "items; batch-audit takes comma-separated scope)\"},\"plan\":{\"type\":\"object\",\"description\":\"Custom workflow JSON:" ++
-    " {name, budget_tokens, max_concurrency, steps:[...]}. Step kinds: agent {kind,id,title?,prompt,session?}; para" ++
-    "llel {kind,title,tasks:[{id,prompt,model?,session?}],compact?}; pipeline {kind,title,items:[str],stages:[{id,p" ++
-    "rompt}],compact?} (no barrier between items; {{item}}=item, {{prev}}=prior stage output, first stage {{prev}}=" ++
-    "prior step output); verify {kind,title,prompt(rubric),target?,reviewers:[{id,prompt}],threshold?(0..1,default " ++
-    "1),max_rework?(0..5,default 2),strict?,revise_prompt?} (reviewers see {{target}} draft and must end with 'VERD" ++
-    "ICT: PASS' or 'VERDICT: FAIL'; revise_prompt uses {{goal}},{{draft}},{{feedback}}); human {kind,id,prompt,titl" ++
-    "e?} (interactive user input; only in interactive shell, supports {{prev}}). Prompts support {{prev}} and {{res" ++
-    "ults}} for prior step output.\"},\"budget_tokens\":{\"type\":\"integer\",\"description\":\"Workflow token budget cap\"},\"" ++
-    "run_id\":{\"type\":\"string\",\"description\":\"Run ID to resume from journal (or resume=true to use latest run)\"},\"re" ++
-    "sume\":{\"type\":\"boolean\",\"description\":\"Resume from an existing run journal (pass run_id or omit to resume most" ++
-    " recent run)\"}}}}}";
+    "are journaled \\u2014 pass run_id from an interrupted run to resume without re-running finished steps. In inter" ++
+    "active shell, user can press Esc/Ctrl+C to stop.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"template\":{\"typ" ++
+    "e\":\"string\",\"enum\":[\"code-review\",\"research\",\"module-audit\",\"feature-design\",\"quick-scan\",\"batch-audit\",\"verif" ++
+    "ied-design\"],\"description\":\"Built-in workflow template name\"},\"vars\":{\"type\":\"object\",\"description\":\"Template " ++
+    "variables (e.g. scope, topic, language, extra_focus, max_items; batch-audit takes comma-separated scope)\"},\"pl" ++
+    "an\":{\"type\":\"object\",\"description\":\"Custom workflow JSON: {name, budget_tokens, max_concurrency, steps:[...]}." ++
+    " Step kinds: agent {kind,id,title?,prompt,session?,session_max_messages?}; parallel {kind,title,tasks:[{id,pro" ++
+    "mpt,model?,profile?,session?,session_max_messages?}],compact?}; pipeline {kind,title,items:[str],stages:[{id,p" ++
+    "rompt,model?,profile?}],compact?} (no barrier between items; {{item}}=item, {{prev}}=prior stage output, first" ++
+    " stage {{prev}}=prior step output); verify {kind,title,prompt(rubric),target?,reviewers:[{id,prompt,model?}],t" ++
+    "hreshold?(0..1,default 1),max_rework?(0..5,default 2),strict?,revise_prompt?,revise_model?,model?} (reviewers " ++
+    "see {{target}} draft and must end with 'VERDICT: PASS' or 'VERDICT: FAIL' or return JSON {'verdict':'pass'}; r" ++
+    "evise_prompt uses {{goal}},{{draft}},{{feedback}}); human {kind,id,prompt,title?} (interactive user input; onl" ++
+    "y in interactive shell TTY, supports {{prev}}). Prompts support {{prev}} and {{results}} for prior step output" ++
+    ". Different session labels run concurrently; same label serializes and shares history (auto-sanitized against " ++
+    "orphan tool calls).\"},\"budget_tokens\":{\"type\":\"integer\",\"description\":\"Workflow token budget cap\"},\"run_id\":{\"" ++
+    "type\":\"string\",\"description\":\"Run ID to resume from journal (or resume=true to use latest run)\"},\"resume\":{\"ty" ++
+    "pe\":\"boolean\",\"description\":\"Resume from an existing run journal (pass run_id or omit to resume most recent ru" ++
+    "n)\"}}}}}";
+
+fn isStdinTty() bool {
+    _ = std.posix.tcgetattr(std.posix.STDIN_FILENO) catch return false;
+    return true;
+}
 
 var g_swarm_perm_mode: []const u8 = "auto";
 
 pub const HumanPromptFn = *const fn (alloc: std.mem.Allocator, io: std.Io, question: []const u8) anyerror!?[]u8;
 var g_human_prompt_fn: ?HumanPromptFn = null;
+var g_enable_interrupt: bool = false;
 
+/// Called by the interactive shell setup (never by non-interactive `ask`).
 pub fn setHumanPromptFn(f: ?HumanPromptFn) void {
     g_human_prompt_fn = f;
+    g_enable_interrupt = f != null;
+}
+
+const InterruptMonitor = struct {
+    io: std.Io,
+    done: std.atomic.Value(bool) = .init(false),
+    human_active: std.atomic.Value(bool) = .init(false),
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    notified: std.atomic.Value(bool) = .init(false),
+};
+
+fn triggerInterrupt(m: *InterruptMonitor) void {
+    m.stop_flag.store(true, .release);
+    if (!m.notified.swap(true, .monotonic)) {
+        std.Io.File.stderr().writeStreamingAll(m.io, "\n\x1b[33m⚡ 收到中断指令，正在停止 Swarm（已完成节点已写入 journal，可按 run_id 续跑）…\x1b[0m\n") catch {};
+    }
+}
+
+fn sleepMs(m: *InterruptMonitor, ms: u64) void {
+    std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(@intCast(ms)), .clock = .awake }, m.io) catch {};
+}
+
+/// Monitors stdin ONLY during interactive Swarm runs to catch Esc / Ctrl+C.
+/// Uses allocation-free reads and yields completely while human prompts read stdin.
+fn interruptMonitorMain(m: *InterruptMonitor) void {
+    while (!m.done.load(.acquire)) {
+        if (m.human_active.load(.acquire)) {
+            sleepMs(m, 50);
+            continue;
+        }
+        var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
+        const n = std.posix.poll(&pfd, 100) catch continue;
+        if (n == 0 or m.done.load(.acquire) or m.human_active.load(.acquire)) continue;
+        if ((pfd[0].revents & std.posix.POLL.IN) == 0) continue;
+
+        var one: [1]u8 = undefined;
+        const rn = std.posix.read(std.posix.STDIN_FILENO, &one) catch continue;
+        if (rn == 0) continue;
+        if (one[0] == 0x03) {
+            triggerInterrupt(m);
+        } else if (one[0] == 0x1b) {
+            // Distinguish lone Esc from escape sequences (arrow keys, etc.).
+            var seq_pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
+            const n2 = std.posix.poll(&seq_pfd, 25) catch 0;
+            if (n2 > 0 and (seq_pfd[0].revents & std.posix.POLL.IN) != 0) {
+                var rest: [32]u8 = undefined;
+                _ = std.posix.read(std.posix.STDIN_FILENO, &rest) catch 0;
+                continue; // escape sequence, not a cancel key
+            }
+            if (!m.human_active.load(.acquire)) triggerInterrupt(m);
+        }
+    }
 }
 
 const HumanBridgeCtx = struct {
     io: std.Io,
     fn_ptr: HumanPromptFn,
+    mon: *InterruptMonitor,
 };
 
 var g_human_mutex: std.Io.Mutex = .init;
 
 fn humanBridge(ctx_ptr: ?*anyopaque, question: []const u8, alloc: std.mem.Allocator) anyerror!?[]u8 {
     const hctx: *HumanBridgeCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    if (!isStdinTty()) return null;
     g_human_mutex.lockUncancelable(hctx.io);
     defer g_human_mutex.unlock(hctx.io);
-    return hctx.fn_ptr(alloc, hctx.io, question);
+
+    hctx.mon.human_active.store(true, .release);
+    defer hctx.mon.human_active.store(false, .release);
+
+    const ans = try hctx.fn_ptr(alloc, hctx.io, question);
+    if (ans == null) {
+        // User cancelled at the human prompt: stop the whole workflow cleanly.
+        triggerInterrupt(hctx.mon);
+    }
+    return ans;
+}
+
+var g_session_ledger: ?*journal.BudgetLedger = null;
+var g_session_ledger_mutex: std.Io.Mutex = .init;
+
+fn getSessionLedger(io: std.Io) *journal.BudgetLedger {
+    g_session_ledger_mutex.lockUncancelable(io);
+    defer g_session_ledger_mutex.unlock(io);
+    if (g_session_ledger) |l| return l;
+    // Process-lifetime singleton backed by page_allocator (never leaks into caller GPA).
+    const a = std.heap.page_allocator;
+    const l = a.create(journal.BudgetLedger) catch unreachable;
+    var total: ?u64 = null;
+    if (std.c.getenv("ZEEPSEEK_SWARM_SESSION_BUDGET")) |env| {
+        total = std.fmt.parseInt(u64, std.mem.span(env), 10) catch null;
+        if (total != null and total.? == 0) total = null;
+    }
+    l.* = journal.BudgetLedger.init(io, a, total);
+    g_session_ledger = l;
+    return l;
 }
 
 pub fn setPermissionMode(mode: []const u8) void {
@@ -89,6 +182,7 @@ fn runWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: engine.TaskSp
     var rr = try runner.runWithCallbacks(alloc, io, &profile, .{
         .task = task.prompt,
         .history_in = task.history,
+        .max_history_messages = task.session_max_messages,
         .model = model,
         .endpoint = wctx.endpoint,
         .api_key = wctx.api_key,
@@ -229,14 +323,27 @@ pub fn executeSwarmTool(alloc: std.mem.Allocator, io: std.Io, args_json: []const
     defer alloc.destroy(progress_ctx_ptr);
     progress_ctx_ptr.* = .{ .wctx = &wctx, .started_ns = started_ns };
 
-    var hctx = HumanBridgeCtx{ .io = io, .fn_ptr = g_human_prompt_fn orelse undefined };
-    const has_human = g_human_prompt_fn != null;
+    var mon = InterruptMonitor{ .io = io };
+    const enable_mon = g_enable_interrupt and isStdinTty();
+    var mon_thread: ?std.Thread = null;
+    if (enable_mon) {
+        mon_thread = std.Thread.spawn(.{}, interruptMonitorMain, .{&mon}) catch null;
+    }
+    defer if (mon_thread) |t| {
+        mon.done.store(true, .release);
+        t.join();
+    };
+
+    const has_human = g_human_prompt_fn != null and isStdinTty();
+    var hctx = HumanBridgeCtx{ .io = io, .fn_ptr = g_human_prompt_fn orelse undefined, .mon = &mon };
+    const sess_ledger = getSessionLedger(io);
 
     var summary = try engine.runWorkflow(alloc, io, plan_json, .{
         .state_dir = state_dir,
         .run_id = if (run_id_opt) |r| r else null,
         .budget_tokens = budget_tokens,
-        .stop_flag = null,
+        .session_ledger = sess_ledger,
+        .stop_flag = &mon.stop_flag,
         .on_progress = swarmProgressCallback,
         .progress_ctx = progress_ctx_ptr,
         .human_handler = if (has_human) humanBridge else null,
@@ -247,14 +354,25 @@ pub fn executeSwarmTool(alloc: std.mem.Allocator, io: std.Io, args_json: []const
     });
     defer summary.deinit(alloc);
 
+    // Stop and join monitor thread BEFORE returning or touching stack locals it uses.
+    if (mon_thread) |t| {
+        mon.done.store(true, .release);
+        t.join();
+        mon_thread = null;
+    }
+
     if (summary.success) {
         return std.fmt.allocPrint(alloc, "{s}\n\n[swarm 完成：run_id={s}，步骤 {d}/{d}，缓存命中 {d}，本次新耗 tokens 输入 {d}/输出 {d}]", .{
             summary.final_output, summary.run_id, summary.steps_completed, summary.steps_total, summary.cache_hits, summary.input_tokens, summary.output_tokens,
         });
     } else {
         const err_text = summary.error_msg orelse "unknown error";
-        return std.fmt.allocPrint(alloc, "Swarm run incomplete: {s}\nRun ID: {s}（已完成节点已写入 journal；重新调用 swarm 并传 run_id=\"{s}\" 即可断点续跑，已完成且输入未变的步骤不会重复执行）", .{
-            err_text, summary.run_id, summary.run_id,
+        const interrupt_note = if (mon.stop_flag.load(.acquire))
+            "\n注意：本次中断由用户主动触发（Esc/Ctrl+C 或人工取消）。请勿自动重试或再次调用 swarm，除非用户明确要求；请直接向用户简短说明已中断并提供 run_id。"
+        else
+            "";
+        return std.fmt.allocPrint(alloc, "Swarm run incomplete: {s}\nRun ID: {s}（已完成节点已写入 journal；重新调用 swarm 并传 run_id=\"{s}\" 即可断点续跑，已完成且输入未变的步骤不会重复执行）{s}", .{
+            err_text, summary.run_id, summary.run_id, interrupt_note,
         });
     }
 }
@@ -275,7 +393,13 @@ fn swarmProgressCallback(ctx: ?*anyopaque, kind: engine.ProgressKind, phase: []c
             if (detail.len > 0) buf.print(a, "\x1b[32m  ✓ 阶段完成\x1b[0m \x1b[90m({s})\x1b[0m\n", .{detail}) catch return else return;
         },
         .task_start => buf.print(a, "\x1b[90m  ● {s} 执行中…\x1b[0m\n", .{label}) catch return,
-        .task_done => buf.print(a, "\x1b[32m  ✓ {s}\x1b[0m \x1b[90m({s})\x1b[0m\n", .{ label, detail }) catch return,
+        .task_done => {
+            if (std.mem.startsWith(u8, detail, "VERDICT: FAIL")) {
+                buf.print(a, "\x1b[33m  ↺ {s} 建议返工\x1b[0m \x1b[90m({s})\x1b[0m\n", .{ label, detail }) catch return;
+            } else {
+                buf.print(a, "\x1b[32m  ✓ {s}\x1b[0m \x1b[90m({s})\x1b[0m\n", .{ label, detail }) catch return;
+            }
+        },
         .task_failed => buf.print(a, "\x1b[33m  ✗ {s} 未完成 ({s})\x1b[0m\n", .{ label, detail }) catch return,
         .skipped => buf.print(a, "\x1b[90m  – {s} 已跳过\x1b[0m\n", .{label}) catch return,
     }

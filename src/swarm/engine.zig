@@ -33,6 +33,7 @@ pub const TaskSpec = struct {
     profile: ?[]const u8 = null,
     phase: []const u8,
     session: ?[]const u8 = null,
+    session_max_messages: usize = 0,
     /// Borrowed JSON array of prior non-system chat messages (for `session` calls).
     /// Valid only for the duration of the `worker_fn` call.
     history: ?[]const u8 = null,
@@ -123,12 +124,14 @@ const TaskDef = struct {
     model: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     session: ?[]const u8 = null,
+    session_max_messages: usize = 0,
 };
 
 const StageDef = struct {
     id: []const u8,
     prompt: []const u8,
     model: ?[]const u8 = null,
+    profile: ?[]const u8 = null,
 };
 
 const StepDef = struct {
@@ -148,6 +151,7 @@ const StepDef = struct {
     max_rework: usize = 2,
     strict: bool = false,
     revise_prompt: ?[]const u8 = null,
+    revise_model: ?[]const u8 = null,
 
     fn freeOwned(self: *const StepDef, alloc: std.mem.Allocator) void {
         alloc.free(self.tasks);
@@ -423,9 +427,10 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                     }
                     session = sv_s.string;
                 }
+                const smm = (try parseSessionMaxMessages(sobj, si, id, alloc, out_err)) orelse return null;
                 alloc.free(st.tasks);
                 st.tasks = try alloc.alloc(TaskDef, 1);
-                st.tasks[0] = .{ .id = id, .prompt = prompt, .model = step_model, .profile = step_profile, .session = session };
+                st.tasks[0] = .{ .id = id, .prompt = prompt, .model = step_model, .profile = step_profile, .session = session, .session_max_messages = smm };
                 st.id = id;
                 st.title = title;
             },
@@ -497,7 +502,8 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                             return null;
                         }
                     }
-                    st.tasks[ti] = .{ .id = tid, .prompt = tprompt, .model = tmodel, .profile = optString(tobj, "profile"), .session = tsession };
+                    const tsmm = (try parseSessionMaxMessages(tobj, si, tid, alloc, out_err)) orelse return null;
+                    st.tasks[ti] = .{ .id = tid, .prompt = tprompt, .model = tmodel, .profile = optString(tobj, "profile"), .session = tsession, .session_max_messages = tsmm };
                 }
                 st.id = title;
                 st.title = title;
@@ -565,7 +571,15 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                             return null;
                         }
                     }
-                    st.stages[sgi] = .{ .id = gid, .prompt = gprompt, .model = gmodel };
+                    var gprofile: ?[]const u8 = step_profile;
+                    if (gobj.get("profile")) |pv| {
+                        if (pv != .string or pv.string.len == 0) {
+                            out_err.* = try planError(alloc, "step {d} (pipeline '{s}') stage '{s}': 'profile' must be a non-empty string", .{ si, title, gid });
+                            return null;
+                        }
+                        gprofile = pv.string;
+                    }
+                    st.stages[sgi] = .{ .id = gid, .prompt = gprompt, .model = gmodel, .profile = gprofile };
                 }
                 st.id = title;
                 st.title = title;
@@ -629,6 +643,13 @@ fn parsePlan(alloc: std.mem.Allocator, plan_json: []const u8, out_err: *?RunSumm
                         return null;
                     }
                     st.revise_prompt = rv.string;
+                }
+                if (sobj.get("revise_model")) |rmv| {
+                    if (rmv != .string or rmv.string.len == 0) {
+                        out_err.* = try planError(alloc, "step {d} (verify '{s}'): 'revise_model' must be a non-empty string", .{ si, title });
+                        return null;
+                    }
+                    st.revise_model = rmv.string;
                 }
                 const rvals = try requireArray(alloc, sobj, "reviewers", 1, MAX_REVIEWERS, si, title, out_err) orelse return null;
                 alloc.free(st.reviewers);
@@ -744,6 +765,15 @@ fn requireArray(
     return items;
 }
 
+fn parseSessionMaxMessages(obj: std.json.ObjectMap, si: usize, label: []const u8, alloc: std.mem.Allocator, out_err: *?RunSummary) !?usize {
+    const mv = obj.get("session_max_messages") orelse return @as(usize, 0);
+    if (mv != .integer or mv.integer < 0 or mv.integer > 2000) {
+        out_err.* = try planError(alloc, "step {d} task '{s}': 'session_max_messages' must be an integer in 0..2000", .{ si, label });
+        return null;
+    }
+    return @as(usize, @intCast(mv.integer));
+}
+
 fn planValueDesc(v: std.json.Value) []const u8 {
     return switch (v) {
         .integer => "non-integer or out-of-range number",
@@ -811,6 +841,11 @@ fn substitutePrompt(alloc: std.mem.Allocator, input: []const u8, prev: []const u
 // Execution context & session state
 // ═══════════════════════════════════════════════════════════════════════
 
+const SessionSlot = struct {
+    mutex: std.Io.Mutex = .init,
+    history: ?[]u8 = null, // owned by ExecCtx.alloc; accessed under mutex
+};
+
 const ExecCtx = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -820,18 +855,32 @@ const ExecCtx = struct {
     opts: RunOptions,
     deps: Deps,
     plan_model: ?[]const u8 = null,
-    session_exec_mutex: std.Io.Mutex = .init,
-    sessions: std.StringHashMap([]u8), // guarded by session_exec_mutex; values owned by alloc
+    // Map is mutated only on the main thread outside parallel execution.
+    sessions: std.StringHashMap(*SessionSlot),
     total_in: std.atomic.Value(u64) = .init(0),
     total_out: std.atomic.Value(u64) = .init(0),
 
     fn deinit(self: *ExecCtx) void {
         var it = self.sessions.iterator();
         while (it.next()) |e| {
+            const slot = e.value_ptr.*;
+            if (slot.history) |h| self.alloc.free(h);
+            self.alloc.destroy(slot);
             self.alloc.free(e.key_ptr.*);
-            self.alloc.free(e.value_ptr.*);
         }
         self.sessions.deinit();
+    }
+
+    /// Main thread only: call during pre-population or outside parallel execution.
+    fn getOrCreateSlot(self: *ExecCtx, label: []const u8) !*SessionSlot {
+        if (self.sessions.get(label)) |slot| return slot;
+        const slot = try self.alloc.create(SessionSlot);
+        errdefer self.alloc.destroy(slot);
+        slot.* = .{};
+        const key_copy = try self.alloc.dupe(u8, label);
+        errdefer self.alloc.free(key_copy);
+        try self.sessions.put(key_copy, slot);
+        return slot;
     }
 
     fn resolvedModel(self: *const ExecCtx, m: ?[]const u8) []const u8 {
@@ -846,22 +895,14 @@ const ExecCtx = struct {
         _ = self.total_in.fetchAdd(in_tok, .monotonic);
         _ = self.total_out.fetchAdd(out_tok, .monotonic);
     }
-
-    /// Update session history map for `label`. Caller must hold `session_exec_mutex`
-    /// or be on the main thread with no worker threads running.
-    fn updateSession(self: *ExecCtx, label: []const u8, hist_json: []const u8) !void {
-        const val_copy = try self.alloc.dupe(u8, hist_json);
-        errdefer self.alloc.free(val_copy);
-        if (self.sessions.getPtr(label)) |slot| {
-            self.alloc.free(slot.*);
-            slot.* = val_copy;
-        } else {
-            const key_copy = try self.alloc.dupe(u8, label);
-            errdefer self.alloc.free(key_copy);
-            try self.sessions.put(key_copy, val_copy);
-        }
-    }
 };
+
+/// Caller must hold `slot.mutex` (or be on the main thread with no workers running).
+fn updateSlotHistory(alloc: std.mem.Allocator, slot: *SessionSlot, hist_json: []const u8) !void {
+    const val_copy = try alloc.dupe(u8, hist_json);
+    if (slot.history) |old| alloc.free(old);
+    slot.history = val_copy;
+}
 
 fn addPhaseOnly(guard: *journal.BudgetGuard, phase: []const u8, tokens: u64) void {
     if (guard.session) |s| s.addPhaseTokens(phase, tokens);
@@ -899,14 +940,13 @@ fn workerLoop(w: *WorkerShared) void {
         if (w.from_cache[i]) continue;
 
         const spec = w.specs[i];
-        const has_session = spec.session != null;
-        if (has_session) ctx.session_exec_mutex.lockUncancelable(ctx.io);
-        defer if (has_session) ctx.session_exec_mutex.unlock(ctx.io);
+        const slot: ?*SessionSlot = if (spec.session) |label| ctx.sessions.get(label).? else null;
+        if (slot) |s| s.mutex.lockUncancelable(ctx.io);
+        defer if (slot) |s| s.mutex.unlock(ctx.io);
 
         var task_spec = spec;
-        if (has_session) {
-            if (ctx.sessions.get(spec.session.?)) |hist| task_spec.history = hist;
-        }
+        task_spec.session_max_messages = spec.session_max_messages;
+        if (slot) |s| task_spec.history = s.history;
 
         const outcome_opt: ?TaskOutcome = blk: {
             const res = ctx.deps.worker_fn(ctx.deps.worker_ctx, ctx.alloc, task_spec) catch |err| {
@@ -920,8 +960,8 @@ fn workerLoop(w: *WorkerShared) void {
             const tok = out.input_tokens + out.output_tokens;
             if (ctx.guard.session) |s| s.addTokens(tok);
             if (ctx.guard.workflow) |wf| wf.addTokens(tok);
-            if (has_session and out.success) {
-                if (out.history) |h| ctx.updateSession(spec.session.?, h) catch {};
+            if (slot != null and out.success) {
+                if (out.history) |h| updateSlotHistory(ctx.alloc, slot.?, h) catch {};
             }
             w.results[i] = out;
         }
@@ -1017,6 +1057,7 @@ fn runAgentOrParallelStep(
             .profile = td.profile,
             .phase = phase,
             .session = td.session,
+            .session_max_messages = td.session_max_messages,
         };
         var sig = journal.signature(prompts[i], model_str);
         if (td.session) |slabel| {
@@ -1032,13 +1073,17 @@ fn runAgentOrParallelStep(
         else => unreachable,
     });
 
-    // Session map pre-population for cache lookups & lookups on main thread.
+    // Main thread only before workers spawn: hash and update per-session history.
     for (0..n) |i| {
         var sig = sigs[i];
-        if (specs[i].session) |slabel| {
-            ctx.session_exec_mutex.lockUncancelable(ctx.io);
-            if (ctx.sessions.get(slabel)) |h| sig = std.hash.Wyhash.hash(sig, h);
-            ctx.session_exec_mutex.unlock(ctx.io);
+        const slot: ?*SessionSlot = if (specs[i].session) |slabel|
+            try ctx.getOrCreateSlot(slabel)
+        else
+            null;
+        if (slot) |s| {
+            s.mutex.lockUncancelable(ctx.io);
+            if (s.history) |h| sig = std.hash.Wyhash.hash(sig, h);
+            s.mutex.unlock(ctx.io);
             sigs[i] = sig;
         }
         if (j.lookup(node_keys[i], sig)) |c| {
@@ -1051,8 +1096,12 @@ fn runAgentOrParallelStep(
             };
             from_cache[i] = true;
             guard.record(phase, c.input_tokens, c.output_tokens);
-            if (specs[i].session) |slabel| {
-                if (c.history) |h| try ctx.updateSession(slabel, h);
+            if (slot) |s| {
+                if (c.history) |h| {
+                    s.mutex.lockUncancelable(ctx.io);
+                    defer s.mutex.unlock(ctx.io);
+                    try updateSlotHistory(alloc, s, h);
+                }
             }
         }
     }
@@ -1234,7 +1283,7 @@ const PipeShared = struct {
                     .id = stg.id,
                     .prompt = prompt,
                     .model = model_str,
-                    .profile = self.step.profile,
+                    .profile = stg.profile orelse self.step.profile,
                     .phase = phase,
                 }) catch |err| TaskOutcome{
                     .success = false,
@@ -1362,7 +1411,58 @@ fn runPipelineStep(ctx: *ExecCtx, max_concurrency: usize, si: usize, step: StepD
 
 /// Parse verdict from reviewer output. Returns `true` = PASS, `false` = FAIL,
 /// `null` = undecided (never treated as PASS).
+fn verdictFromWord(word: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(word, "pass") or
+        std.ascii.eqlIgnoreCase(word, "passed") or
+        std.ascii.eqlIgnoreCase(word, "approve") or
+        std.ascii.eqlIgnoreCase(word, "approved")) return true;
+    if (std.ascii.eqlIgnoreCase(word, "fail") or
+        std.ascii.eqlIgnoreCase(word, "failed") or
+        std.ascii.eqlIgnoreCase(word, "reject") or
+        std.ascii.eqlIgnoreCase(word, "rejected")) return false;
+    return null;
+}
+
 pub fn parseVerdict(output: []const u8) ?bool {
+    const trimmed = std.mem.trim(u8, output, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        const parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch null;
+        if (parsed_opt) |p| {
+            defer p.deinit();
+            if (p.value == .object) {
+                if (p.value.object.get("verdict")) |vv| {
+                    if (vv == .string) return verdictFromWord(vv.string);
+                }
+                return null;
+            }
+        }
+    }
+
+    // Embedded JSON fragment fallback (e.g. prose followed by {"verdict": "..."}).
+    const tail = if (output.len > 400) output[output.len - 400 ..] else output;
+    const json_key = "\"verdict\"";
+    var last_key: ?usize = null;
+    var search_pos: usize = 0;
+    while (std.mem.indexOfPos(u8, tail, search_pos, json_key)) |kp| {
+        last_key = kp;
+        search_pos = kp + json_key.len;
+    }
+    if (last_key) |kp| {
+        const after = tail[kp + json_key.len ..];
+        var ci: usize = 0;
+        while (ci < after.len and std.ascii.isWhitespace(after[ci])) : (ci += 1) {}
+        if (ci < after.len and after[ci] == ':') {
+            var start: usize = 0;
+            const after_colon = after[ci + 1 ..];
+            while (start < after_colon.len and (std.ascii.isWhitespace(after_colon[start]) or after_colon[start] == '"' or after_colon[start] == '\'')) : (start += 1) {}
+            var rest = after_colon[start..];
+            var end: usize = 0;
+            while (end < rest.len and std.ascii.isAlphabetic(rest[end])) : (end += 1) {}
+            rest = rest[0..end];
+            if (rest.len > 0) return verdictFromWord(rest);
+        }
+    }
+
     const window = if (output.len > 600) output[output.len - 600 ..] else output;
     // 1. Look for "verdict:" (last occurrence) case-insensitively.
     var last_pos: ?usize = null;
@@ -1627,7 +1727,7 @@ fn runVerifyStep(ctx: *ExecCtx, max_concurrency: usize, si: usize, step: StepDef
         defer alloc.free(rev_key);
         var call_err: ?[]u8 = null;
         defer if (call_err) |e| alloc.free(e);
-        const new_draft_opt = try runMainThreadCall(ctx, rev_key, rev_prompt, ctx.resolvedModel(step.model), step.profile, "reviser", phase, &call_err);
+        const new_draft_opt = try runMainThreadCall(ctx, rev_key, rev_prompt, ctx.resolvedModel(step.revise_model orelse step.model), step.profile, "reviser", phase, &call_err);
         if (new_draft_opt) |nd| {
             alloc.free(draft);
             draft = nd;
@@ -1742,9 +1842,21 @@ pub fn runWorkflow(alloc: std.mem.Allocator, io: std.Io, plan_json: []const u8, 
         .opts = opts,
         .deps = deps,
         .plan_model = plan.model,
-        .sessions = std.StringHashMap([]u8).init(alloc),
+        .sessions = std.StringHashMap(*SessionSlot).init(alloc),
     };
     defer ectx.deinit();
+
+    // Pre-populate all session slots on the main thread before any workers run.
+    for (plan.steps) |step| {
+        switch (step.kind) {
+            .agent, .parallel => {
+                for (step.tasks) |td| {
+                    if (td.session) |label| _ = try ectx.getOrCreateSlot(label);
+                }
+            },
+            else => {},
+        }
+    }
 
     const steps_total = plan.steps.len;
     var steps_completed: usize = 0;
@@ -2914,4 +3026,285 @@ test "human step invokes handler once then replays from journal, and fails clear
     defer s3.deinit(alloc);
     try std.testing.expect(!s3.success);
     try std.testing.expect(s3.error_msg != null and std.mem.indexOf(u8, s3.error_msg.?, "interactive") != null);
+}
+
+
+test "plan validation rejects invalid session_max_messages revise_model and stage profile with zero calls" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+    var m = makeMock(io, alloc);
+    defer {
+        freeMockModels(&m);
+        m.deinit();
+    }
+    const cases = [_]struct { json: []const u8, field: []const u8 }{
+        .{ .json = "{\"steps\":[{\"kind\":\"agent\",\"id\":\"a\",\"prompt\":\"x\",\"session_max_messages\":-1}]}", .field = "session_max_messages" },
+        .{ .json = "{\"steps\":[{\"kind\":\"agent\",\"id\":\"a\",\"prompt\":\"x\",\"session_max_messages\":\"x\"}]}", .field = "session_max_messages" },
+        .{ .json = "{\"steps\":[{\"kind\":\"parallel\",\"title\":\"p\",\"tasks\":[{\"id\":\"t\",\"prompt\":\"x\",\"session_max_messages\":2001}]}]}", .field = "session_max_messages" },
+        .{ .json = "{\"steps\":[{\"kind\":\"parallel\",\"title\":\"p\",\"tasks\":[{\"id\":\"t\",\"prompt\":\"x\",\"session_max_messages\":null}]}]}", .field = "session_max_messages" },
+        .{ .json = "{\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"r\",\"revise_model\":\"\",\"reviewers\":[{\"id\":\"r\",\"prompt\":\"p\"}]}]}", .field = "revise_model" },
+        .{ .json = "{\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"r\",\"revise_model\":42,\"reviewers\":[{\"id\":\"r\",\"prompt\":\"p\"}]}]}", .field = "revise_model" },
+        .{ .json = "{\"steps\":[{\"kind\":\"pipeline\",\"title\":\"p\",\"profile\":\"step-p\",\"items\":[\"x\"],\"stages\":[{\"id\":\"s\",\"prompt\":\"p\",\"profile\":\"\"}]}]}", .field = "profile" },
+        .{ .json = "{\"steps\":[{\"kind\":\"pipeline\",\"title\":\"p\",\"items\":[\"x\"],\"stages\":[{\"id\":\"s\",\"prompt\":\"p\",\"profile\":null}]}]}", .field = "profile" },
+    };
+    for (cases) |c| {
+        var s = try runWorkflow(alloc, io, c.json, .{ .state_dir = dir, .run_id = "smm-val" }, .{ .worker_fn = mockWorker, .worker_ctx = &m });
+        defer s.deinit(alloc);
+        try std.testing.expect(!s.success);
+        try std.testing.expect(s.error_msg != null);
+        try std.testing.expect(std.mem.indexOf(u8, s.error_msg.?, "Plan invalid") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s.error_msg.?, c.field) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), m.callCount());
+}
+
+const ParallelSessionMock = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    sleep_ms: u64 = 100,
+    turns_a: usize = 0,
+    turns_b: usize = 0,
+    active_a: usize = 0,
+    max_active_a: usize = 0,
+    active_total: usize = 0,
+    max_active_total: usize = 0,
+    inconsistent_history: bool = false,
+};
+
+fn parallelSessionWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const m: *ParallelSessionMock = @ptrCast(@alignCast(ctx_ptr.?));
+    m.mutex.lockUncancelable(m.io);
+    const label = task.session orelse "";
+    const is_a = std.mem.eql(u8, label, "A");
+    const prev_turn = if (is_a) m.turns_a else m.turns_b;
+    if (prev_turn == 0) {
+        if (task.history != null) m.inconsistent_history = true;
+    } else {
+        var marker_buf: [32]u8 = undefined;
+        const marker = std.fmt.bufPrint(&marker_buf, "\"turn\":{d}", .{prev_turn}) catch "";
+        if (task.history == null or std.mem.indexOf(u8, task.history.?, marker) == null) {
+            m.inconsistent_history = true;
+        }
+    }
+    m.active_total += 1;
+    if (m.active_total > m.max_active_total) m.max_active_total = m.active_total;
+    if (is_a) {
+        m.active_a += 1;
+        if (m.active_a > m.max_active_a) m.max_active_a = m.active_a;
+    }
+    m.mutex.unlock(m.io);
+
+    sleepMs(m.io, m.sleep_ms);
+
+    m.mutex.lockUncancelable(m.io);
+    if (is_a) {
+        m.turns_a += 1;
+        m.active_a -= 1;
+    } else {
+        m.turns_b += 1;
+    }
+    const next_turn = if (is_a) m.turns_a else m.turns_b;
+    m.active_total -= 1;
+    m.mutex.unlock(m.io);
+
+    const out = try alloc.dupe(u8, "ok");
+    errdefer alloc.free(out);
+    const hist = try std.fmt.allocPrint(alloc, "[{{\"turn\":{d}}}]", .{next_turn});
+    return .{ .success = true, .output = out, .history = hist, .input_tokens = 5, .output_tokens = 5 };
+}
+
+test "different session labels run concurrently while same session label serializes with sequential history" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var conc_m = ParallelSessionMock{ .io = io, .sleep_ms = 150 };
+    const conc_plan =
+        \\{"max_concurrency":2,"steps":[{"kind":"parallel","title":"conc","tasks":[
+        \\  {"id":"a1","prompt":"p1","session":"A"},
+        \\  {"id":"b1","prompt":"p2","session":"B"}
+        \\]}]}
+    ;
+    const t0 = std.Io.Clock.awake.now(io);
+    var s1 = try runWorkflow(alloc, io, conc_plan, .{ .state_dir = dir, .run_id = "sess-conc" }, .{ .worker_fn = parallelSessionWorker, .worker_ctx = &conc_m });
+    const conc_ms = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    defer s1.deinit(alloc);
+    try std.testing.expect(s1.success);
+    try std.testing.expect(conc_ms < 270);
+    try std.testing.expect(conc_m.max_active_total >= 2);
+    try std.testing.expect(!conc_m.inconsistent_history);
+
+    var ser_m = ParallelSessionMock{ .io = io, .sleep_ms = 100 };
+    const ser_plan =
+        \\{"max_concurrency":2,"steps":[{"kind":"parallel","title":"ser","tasks":[
+        \\  {"id":"a1","prompt":"p1","session":"A"},
+        \\  {"id":"a2","prompt":"p2","session":"A"}
+        \\]}]}
+    ;
+    const t1 = std.Io.Clock.awake.now(io);
+    var s2 = try runWorkflow(alloc, io, ser_plan, .{ .state_dir = dir, .run_id = "sess-ser" }, .{ .worker_fn = parallelSessionWorker, .worker_ctx = &ser_m });
+    const ser_ms = t1.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    defer s2.deinit(alloc);
+    try std.testing.expect(s2.success);
+    try std.testing.expect(ser_ms >= 190);
+    try std.testing.expectEqual(@as(usize, 1), ser_m.max_active_a);
+    try std.testing.expectEqual(@as(usize, 2), ser_m.turns_a);
+    try std.testing.expect(!ser_m.inconsistent_history);
+}
+
+const MaxMsgMock = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    seen: [4]usize = .{ 0, 0, 0, 0 },
+    count: usize = 0,
+};
+
+fn maxMsgWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const m: *MaxMsgMock = @ptrCast(@alignCast(ctx_ptr.?));
+    m.mutex.lockUncancelable(m.io);
+    if (m.count < m.seen.len) {
+        m.seen[m.count] = task.session_max_messages;
+        m.count += 1;
+    }
+    m.mutex.unlock(m.io);
+    return .{ .success = true, .output = try alloc.dupe(u8, "ok"), .input_tokens = 1, .output_tokens = 1 };
+}
+
+test "session_max_messages is forwarded into TaskSpec for agent and parallel steps" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var m = MaxMsgMock{ .io = io };
+    const plan =
+        \\{"max_concurrency":1,"steps":[
+        \\  {"kind":"agent","id":"a","prompt":"x","session":"S","session_max_messages":42},
+        \\  {"kind":"parallel","title":"p","tasks":[
+        \\    {"id":"t1","prompt":"1","session":"S","session_max_messages":77},
+        \\    {"id":"t2","prompt":"2","session":"S"}
+        \\  ]}
+        \\]}
+    ;
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "smm-forward" }, .{ .worker_fn = maxMsgWorker, .worker_ctx = &m });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expectEqual(@as(usize, 3), m.count);
+    try std.testing.expectEqual(@as(usize, 42), m.seen[0]);
+    try std.testing.expectEqual(@as(usize, 77), m.seen[1]);
+    try std.testing.expectEqual(@as(usize, 0), m.seen[2]);
+}
+
+const ReviseModelMock = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    alloc: std.mem.Allocator,
+    revise_model_seen: ?[]u8 = null,
+    revise_calls: usize = 0,
+    r1_calls: usize = 0,
+
+    fn deinit(self: *ReviseModelMock) void {
+        if (self.revise_model_seen) |s| self.alloc.free(s);
+    }
+};
+
+fn reviseModelWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const rm: *ReviseModelMock = @ptrCast(@alignCast(ctx_ptr.?));
+    rm.mutex.lockUncancelable(rm.io);
+    defer rm.mutex.unlock(rm.io);
+    if (std.mem.eql(u8, task.id, "reviser")) {
+        rm.revise_calls += 1;
+        if (rm.revise_model_seen) |old| rm.alloc.free(old);
+        rm.revise_model_seen = try rm.alloc.dupe(u8, task.model orelse "");
+        return .{ .success = true, .output = try alloc.dupe(u8, "DRAFT V2"), .input_tokens = 5, .output_tokens = 5 };
+    }
+    rm.r1_calls += 1;
+    const verdict: []const u8 = if (rm.r1_calls == 1) "VERDICT: FAIL" else "VERDICT: PASS";
+    return .{ .success = true, .output = try alloc.dupe(u8, verdict), .input_tokens = 5, .output_tokens = 5 };
+}
+
+test "verify revise_model is used for reviser and parseVerdict accepts JSON verdicts" {
+    try std.testing.expectEqual(@as(?bool, true), parseVerdict("{\"verdict\": \"pass\"}"));
+    try std.testing.expectEqual(@as(?bool, false), parseVerdict("{\"verdict\": \"failed\"}"));
+    try std.testing.expectEqual(@as(?bool, null), parseVerdict("{\"verdict\": \"maybe\"}"));
+    try std.testing.expectEqual(@as(?bool, true), parseVerdict("  {\"verdict\":\"APPROVED\"}\n"));
+    try std.testing.expectEqual(@as(?bool, false), parseVerdict("Result follows: {\"verdict\": \"rejected\"}"));
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var rm = ReviseModelMock{ .io = io, .alloc = alloc };
+    defer rm.deinit();
+    const plan =
+        \\{"steps":[{"kind":"verify","title":"gate","prompt":"rubric","model":"reviewer-model","revise_model":"custom-reviser-model",
+        \\  "target":"INITIAL","reviewers":[{"id":"r1","prompt":"Review {{target}}"}],"max_rework":2}]}
+    ;
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "rev-model" }, .{ .worker_fn = reviseModelWorker, .worker_ctx = &rm });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expectEqualStrings("DRAFT V2", s.final_output);
+    try std.testing.expectEqual(@as(usize, 1), rm.revise_calls);
+    try std.testing.expect(rm.revise_model_seen != null and std.mem.eql(u8, rm.revise_model_seen.?, "custom-reviser-model"));
+}
+
+const StageProfileMock = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    alloc: std.mem.Allocator,
+    profiles: std.ArrayList(?[]u8) = .empty,
+
+    fn deinit(self: *StageProfileMock) void {
+        for (self.profiles.items) |p| if (p) |s| self.alloc.free(s);
+        self.profiles.deinit(self.alloc);
+    }
+};
+
+fn stageProfileWorker(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, task: TaskSpec) anyerror!TaskOutcome {
+    const pm: *StageProfileMock = @ptrCast(@alignCast(ctx_ptr.?));
+    const p_copy: ?[]u8 = if (task.profile) |p| try pm.alloc.dupe(u8, p) else null;
+    pm.mutex.lockUncancelable(pm.io);
+    pm.profiles.append(pm.alloc, p_copy) catch {
+        pm.mutex.unlock(pm.io);
+        if (p_copy) |pc| pm.alloc.free(pc);
+        return error.OutOfMemory;
+    };
+    pm.mutex.unlock(pm.io);
+    return .{ .success = true, .output = try alloc.dupe(u8, "stage-out"), .input_tokens = 1, .output_tokens = 1 };
+}
+
+test "pipeline stage profile overrides step profile in TaskSpec" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try makeTmpPath(io, &tmp, alloc);
+    defer alloc.free(dir);
+
+    var pm = StageProfileMock{ .io = io, .alloc = alloc };
+    defer pm.deinit();
+    const plan =
+        \\{"steps":[{"kind":"pipeline","title":"pipe","profile":"step-prof","items":["item1"],"stages":[
+        \\  {"id":"s1","prompt":"S1 {{item}}","profile":"stage-prof"},
+        \\  {"id":"s2","prompt":"S2 {{prev}}"}
+        \\]}]}
+    ;
+    var s = try runWorkflow(alloc, io, plan, .{ .state_dir = dir, .run_id = "stage-prof" }, .{ .worker_fn = stageProfileWorker, .worker_ctx = &pm });
+    defer s.deinit(alloc);
+    try std.testing.expect(s.success);
+    try std.testing.expectEqual(@as(usize, 2), pm.profiles.items.len);
+    try std.testing.expect(pm.profiles.items[0] != null and std.mem.eql(u8, pm.profiles.items[0].?, "stage-prof"));
+    try std.testing.expect(pm.profiles.items[1] != null and std.mem.eql(u8, pm.profiles.items[1].?, "step-prof"));
 }

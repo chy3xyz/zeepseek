@@ -765,6 +765,16 @@ fn hasValidOptionalSession(obj: std.json.ObjectMap) bool {
     return true;
 }
 
+fn hasValidOptionalSessionMaxMessages(obj: std.json.ObjectMap) bool {
+    if (obj.get("session_max_messages")) |v| {
+        return switch (v) {
+            .integer => |n| n >= 0 and n <= 2000,
+            else => false,
+        };
+    }
+    return true;
+}
+
 fn hasOptionalBool(obj: std.json.ObjectMap, key: []const u8) bool {
     if (obj.get(key)) |v| return v == .bool;
     return true;
@@ -863,6 +873,9 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
                 if (!hasValidOptionalSession(task)) {
                     return failShape(alloc, "steps[{d}].tasks[{d}].session must be a non-empty string when present", .{ s_idx, t_idx });
                 }
+                if (!hasValidOptionalSessionMaxMessages(task)) {
+                    return failShape(alloc, "steps[{d}].tasks[{d}].session_max_messages must be an integer in 0..2000", .{ s_idx, t_idx });
+                }
             }
         } else if (std.mem.eql(u8, kind, "agent")) {
             if (getNonEmptyString(step, "id") == null) {
@@ -873,6 +886,9 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
             }
             if (!hasValidOptionalSession(step)) {
                 return failShape(alloc, "steps[{d}] (agent).session must be a non-empty string when present", .{s_idx});
+            }
+            if (!hasValidOptionalSessionMaxMessages(step)) {
+                return failShape(alloc, "steps[{d}] (agent).session_max_messages must be an integer in 0..2000", .{s_idx});
             }
         } else if (std.mem.eql(u8, kind, "pipeline")) {
             if (!hasOptionalBool(step, "compact")) {
@@ -917,6 +933,9 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
                 }
                 if (st.get("model")) |mv| {
                     if (mv != .string) return failShape(alloc, "steps[{d}].stages[{d}].model must be a string", .{ s_idx, st_idx });
+                }
+                if (st.get("profile") != null) {
+                    if (getNonEmptyString(st, "profile") == null) return failShape(alloc, "steps[{d}].stages[{d}].profile must be a non-empty string", .{ s_idx, st_idx });
                 }
             }
         } else if (std.mem.eql(u8, kind, "verify")) {
@@ -970,7 +989,11 @@ pub fn validatePlanShape(alloc: Allocator, json: []const u8) !?[]u8 {
                 return failShape(alloc, "steps[{d}].strict must be a boolean", .{s_idx});
             }
             if (step.get("revise_prompt")) |rp| {
-                if (rp != .string) return failShape(alloc, "steps[{d}].revise_prompt must be a string", .{s_idx});
+                _ = rp;
+                if (getNonEmptyString(step, "revise_prompt") == null) return failShape(alloc, "steps[{d}].revise_prompt must be a non-empty string", .{s_idx});
+            }
+            if (step.get("revise_model") != null) {
+                if (getNonEmptyString(step, "revise_model") == null) return failShape(alloc, "steps[{d}].revise_model must be a non-empty string", .{s_idx});
             }
         } else if (std.mem.eql(u8, kind, "human")) {
             if (getNonEmptyString(step, "id") == null) {
@@ -1577,4 +1600,24 @@ test "substitutePrompt preserves all engine tokens and substitutes vars" {
     const out = try substitutePrompt(alloc, tmpl, &vars);
     defer alloc.free(out);
     try std.testing.expectEqualStrings("src|English|{{results}}|{{prev}}|{{item}}|{{target}}|{{goal}}|{{draft}}|{{feedback}}", out);
+}
+test "validatePlanShape checks optional session_max_messages, revise_model and stage profile" {
+    const alloc = std.testing.allocator;
+    const ok_json = "{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":2,\"steps\":[{\"kind\":\"agent\",\"id\":\"a\",\"title\":\"a\",\"prompt\":\"p\",\"session\":\"s1\",\"session_max_messages\":20},{\"kind\":\"pipeline\",\"title\":\"pl\",\"items\":[\"x\"],\"stages\":[{\"id\":\"st\",\"prompt\":\"{{item}}\",\"profile\":\"reviewer\"}]},{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"r\",\"reviewers\":[{\"id\":\"r1\",\"prompt\":\"{{target}}\"}],\"revise_model\":\"deepseek-reasoner\"}]}";
+    try std.testing.expect(try validatePlanShape(alloc, ok_json) == null);
+
+    const bad_jsons = [_][]const u8{
+        "{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":1,\"steps\":[{\"kind\":\"agent\",\"id\":\"a\",\"title\":\"a\",\"prompt\":\"p\",\"session_max_messages\":-1}]}",
+        "{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":1,\"steps\":[{\"kind\":\"agent\",\"id\":\"a\",\"title\":\"a\",\"prompt\":\"p\",\"session_max_messages\":5000}]}",
+        "{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":1,\"steps\":[{\"kind\":\"pipeline\",\"title\":\"p\",\"items\":[\"a\"],\"stages\":[{\"id\":\"s\",\"prompt\":\"x\",\"profile\":\"\"}]}]}",
+        "{\"name\":\"x\",\"budget_tokens\":1000,\"max_concurrency\":1,\"steps\":[{\"kind\":\"verify\",\"title\":\"v\",\"prompt\":\"r\",\"reviewers\":[{\"id\":\"r1\",\"prompt\":\"p\"}],\"revise_model\":\"\"}]}",
+    };
+    for (bad_jsons) |bj| {
+        const msg = try validatePlanShape(alloc, bj);
+        if (msg) |m| {
+            alloc.free(m);
+        } else {
+            return error.TestExpectedShapeRejection;
+        }
+    }
 }

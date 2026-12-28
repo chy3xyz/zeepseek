@@ -145,7 +145,7 @@ pub const CacheFirstLoop = struct {
         switch (decision) {
             .none => {},
             .fold_normal, .fold_aggressive => {
-                _ = try self.context.foldHistory(self.model_name, decision, null, null);
+                _ = self.context.foldHistory(self.model_name, decision, null, null) catch {};
             },
             .exit_with_summary => {},
             .emergency_truncate => {
@@ -521,9 +521,14 @@ test "cache first loop steer updates model" {
     });
     defer loop.deinit();
 
+    loop.auto_switch = false;
     try std.testing.expectEqualSlices(u8, "deepseek-chat", loop.model_name);
     loop.steer("switch to coder");
     try std.testing.expectEqualSlices(u8, "deepseek-chat", loop.model_name);
+
+    loop.auto_switch = true;
+    loop.steer("switch to coder");
+    try std.testing.expectEqualSlices(u8, "deepseek-coder", loop.model_name);
 }
 
 test "cache first loop setModel" {

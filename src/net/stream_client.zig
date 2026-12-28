@@ -373,11 +373,7 @@ pub const DeepSeekStreamClient = struct {
         try body.appendSlice(self.allocator, if (stream_param) "\",\"stream\":true,\"messages\":[" else "\",\"stream\":false,\"messages\":[");
 
         if (system_prompt.len > 0) {
-            const cache_tag = switch (cache_decision) {
-                .hit => "(cache)",
-                .miss => "",
-                .none => "",
-            };
+            const cache_tag = if (std.mem.eql(u8, @tagName(cache_decision), "hit")) "(cache)" else "";
             try body.appendSlice(self.allocator, "{\"role\":\"system\",\"content\":\"");
             try escapeJsonString(self.allocator, system_prompt, &body);
             if (cache_tag.len > 0) {
@@ -717,6 +713,7 @@ pub const ToolCallRepairPipeline = struct {
     ) !ToolCallResult {
         var content_buf: []const u8 = "";
         var extracted_calls: std.ArrayList(ToolCallExtracted) = .empty;
+        errdefer extracted_calls.deinit(self.allocator);
 
         const SseChunk = struct {
             choices: []struct {
@@ -927,6 +924,7 @@ pub const ToolCallRepairPipeline = struct {
 
     pub fn suppressRepeats(self: *ToolCallRepairPipeline, calls: []const ToolCallExtracted) ![]ToolCallExtracted {
         var kept: std.ArrayList(ToolCallExtracted) = .empty;
+        defer kept.deinit(self.allocator);
         for (calls) |call| {
             const sig = try std.fmt.allocPrint(self.allocator, "{d}:{s}", .{ call.index, call.name });
             defer self.allocator.free(sig);
@@ -1043,13 +1041,29 @@ test "tool call repair pipeline init and deinit" {
     try std.testing.expect(pipeline.seen_signatures.count() == 0);
 }
 
+fn freeExtractedCalls(alloc: std.mem.Allocator, calls: []ToolCallRepairPipeline.ToolCallExtracted) void {
+    for (calls) |call| {
+        alloc.free(call.name);
+        alloc.free(call.arguments);
+        alloc.free(call.signature);
+    }
+    alloc.free(calls);
+}
+
 test "tool call repair pipeline basic parse" {
     var pipeline = ToolCallRepairPipeline.init(std.testing.allocator);
     defer pipeline.deinit();
 
-    const json = "{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}";
+    const json = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}";
     const result = try pipeline.processChunk(json);
-    defer std.testing.allocator.free(result.calls);
+    defer {
+        for (result.calls) |call| {
+            std.testing.allocator.free(call.name);
+            std.testing.allocator.free(call.arguments);
+            std.testing.allocator.free(call.signature);
+        }
+        std.testing.allocator.free(result.calls);
+    }
 
     try std.testing.expect(result.calls.len == 1);
     try std.testing.expectEqualSlices(u8, "bash", result.calls[0].name);
@@ -1058,27 +1072,38 @@ test "tool call repair pipeline basic parse" {
 }
 
 test "tool call repair pipeline suppress repeats" {
-    var pipeline = ToolCallRepairPipeline.init(std.testing.allocator);
-    defer pipeline.deinit();
+    const alloc = std.testing.allocator;
 
-    const json1 = "{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}";
-    const json2 = "{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}";
-    const json3 = "{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}";
+    var stream_pipeline = ToolCallRepairPipeline.init(alloc);
+    defer stream_pipeline.deinit();
 
-    const result1 = try pipeline.processChunk(json1);
-    defer std.testing.allocator.free(result1.calls);
-    const result2 = try pipeline.processChunk(json2);
-    defer std.testing.allocator.free(result2.calls);
-    const result3 = try pipeline.processChunk(json3);
-    defer std.testing.allocator.free(result3.calls);
+    const json1 = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}";
+    const json2 = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}";
+
+    const result1 = try stream_pipeline.processChunk(json1);
+    defer freeExtractedCalls(alloc, result1.calls);
+    const result2 = try stream_pipeline.processChunk(json2);
+    defer freeExtractedCalls(alloc, result2.calls);
 
     try std.testing.expectEqual(@as(usize, 1), result1.calls.len);
-    try std.testing.expectEqual(@as(usize, 1), result2.calls.len);
-    try std.testing.expectEqual(@as(usize, 1), result3.calls.len);
+    try std.testing.expectEqual(@as(usize, 0), result2.calls.len);
 
-    const filtered = try pipeline.suppressRepeats(&[_]ToolCallRepairPipeline.ToolCallExtracted{ result1.calls[0], result2.calls[0], result3.calls[0] });
-    defer std.testing.allocator.free(filtered);
-    try std.testing.expectEqual(@as(usize, 2), filtered.len);
+    var repeat_pipeline = ToolCallRepairPipeline.init(alloc);
+    defer repeat_pipeline.deinit();
+
+    const candidates = [_]ToolCallRepairPipeline.ToolCallExtracted{
+        .{ .index = 0, .name = "bash", .arguments = "{}", .signature = "" },
+        .{ .index = 0, .name = "bash", .arguments = "{}", .signature = "" },
+        .{ .index = 0, .name = "ls", .arguments = "{}", .signature = "" },
+        .{ .index = 1, .name = "bash", .arguments = "{}", .signature = "" },
+    };
+    const filtered = try repeat_pipeline.suppressRepeats(&candidates);
+    defer alloc.free(filtered);
+    try std.testing.expectEqual(@as(usize, 3), filtered.len);
+
+    const filtered_again = try repeat_pipeline.suppressRepeats(filtered);
+    defer alloc.free(filtered_again);
+    try std.testing.expectEqual(@as(usize, 0), filtered_again.len);
 }
 
 test "tool call repair pipeline balance json" {
@@ -1092,11 +1117,17 @@ test "tool call repair pipeline balance json" {
 }
 
 test "tool call repair pipeline extract single call" {
-    var pipeline = ToolCallRepairPipeline.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var pipeline = ToolCallRepairPipeline.init(alloc);
     defer pipeline.deinit();
 
     const obj = "{\"index\":2,\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}";
     const extracted = try pipeline.extractSingleToolCall(obj);
+    defer if (extracted) |e| {
+        alloc.free(e.name);
+        alloc.free(e.arguments);
+        alloc.free(e.signature);
+    };
     try std.testing.expect(extracted != null);
     try std.testing.expectEqual(@as(usize, 2), extracted.?.index);
     try std.testing.expectEqualSlices(u8, "read_file", extracted.?.name);
@@ -1104,11 +1135,17 @@ test "tool call repair pipeline extract single call" {
 }
 
 test "tool call repair pipeline repair and parse" {
-    var pipeline = ToolCallRepairPipeline.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var pipeline = ToolCallRepairPipeline.init(alloc);
     defer pipeline.deinit();
 
     const truncated = "{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command";
     const result = try pipeline.repairAndParse(truncated);
+    defer if (result) |e| {
+        alloc.free(e.name);
+        alloc.free(e.arguments);
+        alloc.free(e.signature);
+    };
     try std.testing.expect(result != null);
     try std.testing.expectEqualSlices(u8, "bash", result.?.name);
 }

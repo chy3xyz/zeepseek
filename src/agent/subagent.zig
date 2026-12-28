@@ -190,25 +190,10 @@ pub const MergedResult = struct {
     }
 
     pub fn deinit(self: *MergedResult, alloc: std.mem.Allocator) void {
-        for (self.changes) |*ch| {
-            alloc.free(ch.path);
-            alloc.free(ch.description);
-        }
-        alloc.free(self.changes);
-        for (self.evidence) |*ev| {
-            alloc.free(ev.path);
-            alloc.free(ev.snippet);
-        }
-        alloc.free(self.evidence);
-        for (self.risks) |*r| {
-            alloc.free(r.description);
-        }
-        alloc.free(self.risks);
-        for (self.blockers) |*bl| {
-            alloc.free(bl.description);
-            alloc.free(bl.dependency);
-        }
-        alloc.free(self.blockers);
+        freeOwnedChanges(alloc, self.changes);
+        freeOwnedEvidence(alloc, self.evidence);
+        freeOwnedRisks(alloc, self.risks);
+        freeOwnedBlockers(alloc, self.blockers);
         alloc.free(self.summary);
     }
 };
@@ -418,7 +403,8 @@ pub const SubAgentScheduler = struct {
     }
 
     pub fn getCompleted(self: *const SubAgentScheduler) []const SubAgent {
-        var result: std.ArrayList(SubAgent) = .{ .items = &.{}, .capacity = 0 };
+        var result: std.ArrayList(SubAgent) = .empty;
+        defer result.deinit(self.merge_allocator);
         for (self.agents.items) |agent| {
             if (agent.state == .completed or agent.state == .failed or agent.state == .timed_out) {
                 result.append(self.merge_allocator, agent) catch {};
@@ -428,14 +414,20 @@ pub const SubAgentScheduler = struct {
     }
 
     pub fn mergeResults(self: *SubAgentScheduler) !MergedResult {
+        const alloc = self.merge_allocator;
         const completed = self.getCompleted();
-        defer self.merge_allocator.free(completed);
+        defer alloc.free(completed);
 
-        var all_changes: std.ArrayList(Change) = .{ .items = &.{}, .capacity = 0 };
-        var all_evidence: std.ArrayList(Evidence) = .{ .items = &.{}, .capacity = 0 };
-        var all_risks: std.ArrayList(Risk) = .{ .items = &.{}, .capacity = 0 };
-        var all_blockers: std.ArrayList(Blocker) = .{ .items = &.{}, .capacity = 0 };
-        var summary_parts: std.ArrayList([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        var all_changes: std.ArrayList(Change) = .empty;
+        defer all_changes.deinit(alloc);
+        var all_evidence: std.ArrayList(Evidence) = .empty;
+        defer all_evidence.deinit(alloc);
+        var all_risks: std.ArrayList(Risk) = .empty;
+        defer all_risks.deinit(alloc);
+        var all_blockers: std.ArrayList(Blocker) = .empty;
+        defer all_blockers.deinit(alloc);
+        var summary_parts: std.ArrayList([]const u8) = .empty;
+        defer summary_parts.deinit(alloc);
         var total_duration: u64 = 0;
 
         for (completed) |agent| {
@@ -446,37 +438,39 @@ pub const SubAgentScheduler = struct {
 
             if (agent.result) |res| {
                 if (res.summary.len > 0) {
-                    summary_parts.append(self.merge_allocator, res.summary) catch {};
+                    try summary_parts.append(alloc, res.summary);
                 }
                 for (res.changes) |ch| {
-                    all_changes.append(self.merge_allocator, .{ .path = ch, .description = "", .lines_added = 0, .lines_removed = 0 }) catch {};
+                    try all_changes.append(alloc, .{ .path = ch, .description = "", .lines_added = 0, .lines_removed = 0 });
                 }
                 for (res.evidence) |ev| {
                     if (ev.len > 0) {
-                        const ev_parsed = parseEvidenceSnippet(ev, self.merge_allocator);
-                        all_evidence.append(self.merge_allocator, ev_parsed) catch {};
+                        try all_evidence.append(alloc, parseEvidenceSnippet(ev));
                     }
                 }
                 for (res.risks) |r| {
-                    const sev = inferSeverity(r, self.merge_allocator);
-                    all_risks.append(self.merge_allocator, .{ .severity = sev, .description = r }) catch {};
+                    try all_risks.append(alloc, .{ .severity = inferSeverity(r), .description = r });
                 }
                 for (res.blockers) |bl| {
-                    const parsed = parseBlocker(bl, self.merge_allocator);
-                    all_blockers.append(self.merge_allocator, parsed) catch {};
+                    try all_blockers.append(alloc, parseBlocker(bl));
                 }
             }
         }
 
-        const merged_changes = try deduplicateChanges(all_changes.items, self.merge_allocator);
-        const merged_evidence = deduplicateEvidence(all_evidence.items, self.merge_allocator);
-        const merged_risks = deduplicateRisks(all_risks.items, self.merge_allocator);
-        const merged_blockers = deduplicateBlockers(all_blockers.items, self.merge_allocator);
+        const merged_changes = try deduplicateChanges(all_changes.items, alloc);
+        errdefer freeOwnedChanges(alloc, merged_changes);
+        const merged_evidence = try deduplicateEvidence(all_evidence.items, alloc);
+        errdefer freeOwnedEvidence(alloc, merged_evidence);
+        const merged_risks = try deduplicateRisks(all_risks.items, alloc);
+        errdefer freeOwnedRisks(alloc, merged_risks);
+        const merged_blockers = try deduplicateBlockers(all_blockers.items, alloc);
+        errdefer freeOwnedBlockers(alloc, merged_blockers);
 
         const summary = if (summary_parts.items.len > 0)
-            try synthesizeSummary(summary_parts.items, self.merge_allocator)
+            try synthesizeSummary(summary_parts.items, alloc)
         else
-            try self.merge_allocator.dupe(u8, "No results from subagents.");
+            try alloc.dupe(u8, "No results from subagents.");
+        errdefer alloc.free(summary);
 
         return MergedResult{
             .summary = summary,
@@ -566,7 +560,7 @@ pub const SubAgentScheduler = struct {
     }
 };
 
-fn parseEvidenceSnippet(snippet: []const u8, alloc: std.mem.Allocator) Evidence {
+fn parseEvidenceSnippet(snippet: []const u8) Evidence {
     var path: []const u8 = "";
     var line: u32 = 0;
     var rest = snippet;
@@ -574,93 +568,169 @@ fn parseEvidenceSnippet(snippet: []const u8, alloc: std.mem.Allocator) Evidence 
     if (std.mem.indexOfScalar(u8, snippet, ':')) |colon| {
         path = snippet[0..colon];
         rest = snippet[colon + 1..];
-        line = std.fmt.parseInt(u32, rest, 10) catch 0;
-        if (std.mem.indexOf(u8, rest, ":") != null) {
-            if (std.mem.indexOfScalar(u8, rest, ':')) |c| {
-                rest = rest[c + 1..];
-            }
-        }
+        const line_end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
+        line = std.fmt.parseInt(u32, rest[0..line_end], 10) catch 0;
+        if (line_end < rest.len) rest = rest[line_end + 1..];
     }
 
-    return Evidence{
-        .path = alloc.dupe(u8, path) catch path,
-        .line = line,
-        .snippet = alloc.dupe(u8, rest) catch rest,
-    };
+    return .{ .path = path, .line = line, .snippet = rest };
 }
 
-fn parseBlocker(bl: []const u8, alloc: std.mem.Allocator) Blocker {
+fn parseBlocker(bl: []const u8) Blocker {
     if (std.mem.indexOf(u8, bl, " -> ")) |arrow| {
-        return .{
-            .description = alloc.dupe(u8, bl[0..arrow]) catch bl,
-            .dependency = alloc.dupe(u8, bl[arrow + 4..]) catch "",
-        };
+        return .{ .description = bl[0..arrow], .dependency = bl[arrow + 4..] };
     }
-    return .{ .description = alloc.dupe(u8, bl) catch bl, .dependency = "" };
+    return .{ .description = bl, .dependency = "" };
 }
 
-fn inferSeverity(risk: []const u8, alloc: std.mem.Allocator) Severity {
-    const lower = alloc.dupe(u8, risk) catch risk;
-    defer if (!std.mem.eql(u8, lower, risk)) alloc.free(lower);
-    if (std.mem.indexOf(u8, lower, "critical") != null) return .critical;
-    if (std.mem.indexOf(u8, lower, "high") != null) return .high;
-    if (std.mem.indexOf(u8, lower, "medium") != null) return .medium;
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    for (0..haystack.len - needle.len + 1) |i| {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn inferSeverity(risk: []const u8) Severity {
+    if (containsIgnoreCase(risk, "critical")) return .critical;
+    if (containsIgnoreCase(risk, "high")) return .high;
+    if (containsIgnoreCase(risk, "medium")) return .medium;
     return .low;
+}
+
+fn freeOwnedChanges(alloc: std.mem.Allocator, items: []const Change) void {
+    for (items) |ch| {
+        alloc.free(ch.path);
+        alloc.free(ch.description);
+    }
+    alloc.free(items);
+}
+
+fn freeOwnedEvidence(alloc: std.mem.Allocator, items: []const Evidence) void {
+    for (items) |ev| {
+        alloc.free(ev.path);
+        alloc.free(ev.snippet);
+    }
+    alloc.free(items);
+}
+
+fn freeOwnedRisks(alloc: std.mem.Allocator, items: []const Risk) void {
+    for (items) |r| alloc.free(r.description);
+    alloc.free(items);
+}
+
+fn freeOwnedBlockers(alloc: std.mem.Allocator, items: []const Blocker) void {
+    for (items) |bl| {
+        alloc.free(bl.description);
+        alloc.free(bl.dependency);
+    }
+    alloc.free(items);
 }
 
 fn deduplicateChanges(changes: []const Change, alloc: std.mem.Allocator) ![]Change {
     var seen = std.StringHashMap(void).init(alloc);
     defer seen.deinit();
-    var result = try alloc.alloc(Change, changes.len);
-    var count: usize = 0;
+    var result: std.ArrayList(Change) = .empty;
+    errdefer {
+        for (result.items) |ch| {
+            alloc.free(ch.path);
+            alloc.free(ch.description);
+        }
+        result.deinit(alloc);
+    }
     for (changes) |ch| {
-        if (seen.get(ch.path) == null) {
-            seen.put(alloc.dupe(u8, ch.path) catch ch.path, {}) catch {};
-            result[count] = ch;
-            count += 1;
-        }
+        const gop = try seen.getOrPut(ch.path);
+        if (gop.found_existing) continue;
+        const path_copy = try alloc.dupe(u8, ch.path);
+        errdefer alloc.free(path_copy);
+        const desc_copy = try alloc.dupe(u8, ch.description);
+        errdefer alloc.free(desc_copy);
+        try result.append(alloc, .{
+            .path = path_copy,
+            .description = desc_copy,
+            .lines_added = ch.lines_added,
+            .lines_removed = ch.lines_removed,
+        });
     }
-    return result[0..count];
+    return try result.toOwnedSlice(alloc);
 }
 
-fn deduplicateEvidence(evidence: []const Evidence, alloc: std.mem.Allocator) []Evidence {
+fn deduplicateEvidence(evidence: []const Evidence, alloc: std.mem.Allocator) ![]Evidence {
     var seen = std.StringHashMap(void).init(alloc);
-    defer seen.deinit();
-    var result: std.ArrayList(Evidence) = .empty;
-    for (evidence) |ev| {
-        const key = std.fmt.allocPrint(alloc, "{s}:{}", .{ ev.path, ev.line }) catch ev.path;
-        if (seen.get(key) == null) {
-            seen.put(key, {}) catch {};
-            result.append(alloc, ev) catch {};
-        }
+    defer {
+        var key_it = seen.keyIterator();
+        while (key_it.next()) |key_ptr| alloc.free(key_ptr.*);
+        seen.deinit();
     }
-    return result.toOwnedSlice(alloc) catch &.{};
+    var result: std.ArrayList(Evidence) = .empty;
+    errdefer {
+        for (result.items) |ev| {
+            alloc.free(ev.path);
+            alloc.free(ev.snippet);
+        }
+        result.deinit(alloc);
+    }
+    for (evidence) |ev| {
+        const key = try std.fmt.allocPrint(alloc, "{s}:{}", .{ ev.path, ev.line });
+        const gop = seen.getOrPut(key) catch |err| {
+            alloc.free(key);
+            return err;
+        };
+        if (gop.found_existing) {
+            alloc.free(key);
+            continue;
+        }
+        gop.key_ptr.* = key;
+
+        const path_copy = try alloc.dupe(u8, ev.path);
+        errdefer alloc.free(path_copy);
+        const snippet_copy = try alloc.dupe(u8, ev.snippet);
+        errdefer alloc.free(snippet_copy);
+        try result.append(alloc, .{ .path = path_copy, .line = ev.line, .snippet = snippet_copy });
+    }
+    return try result.toOwnedSlice(alloc);
 }
 
-fn deduplicateRisks(risks: []const Risk, alloc: std.mem.Allocator) []Risk {
+fn deduplicateRisks(risks: []const Risk, alloc: std.mem.Allocator) ![]Risk {
     var seen = std.StringHashMap(void).init(alloc);
     defer seen.deinit();
     var result: std.ArrayList(Risk) = .empty;
-    for (risks) |r| {
-        if (seen.get(r.description) == null) {
-            seen.put(alloc.dupe(u8, r.description) catch r.description, {}) catch {};
-            result.append(alloc, r) catch {};
-        }
+    errdefer {
+        for (result.items) |r| alloc.free(r.description);
+        result.deinit(alloc);
     }
-    return result.toOwnedSlice(alloc) catch &.{};
+    for (risks) |r| {
+        const gop = try seen.getOrPut(r.description);
+        if (gop.found_existing) continue;
+        const desc_copy = try alloc.dupe(u8, r.description);
+        errdefer alloc.free(desc_copy);
+        try result.append(alloc, .{ .severity = r.severity, .description = desc_copy });
+    }
+    return try result.toOwnedSlice(alloc);
 }
 
-fn deduplicateBlockers(blockers: []const Blocker, alloc: std.mem.Allocator) []Blocker {
+fn deduplicateBlockers(blockers: []const Blocker, alloc: std.mem.Allocator) ![]Blocker {
     var seen = std.StringHashMap(void).init(alloc);
     defer seen.deinit();
     var result: std.ArrayList(Blocker) = .empty;
-    for (blockers) |bl| {
-        if (seen.get(bl.dependency) == null) {
-            seen.put(alloc.dupe(u8, bl.dependency) catch bl.dependency, {}) catch {};
-            result.append(alloc, bl) catch {};
+    errdefer {
+        for (result.items) |bl| {
+            alloc.free(bl.description);
+            alloc.free(bl.dependency);
         }
+        result.deinit(alloc);
     }
-    return result.toOwnedSlice(alloc) catch &.{};
+    for (blockers) |bl| {
+        const gop = try seen.getOrPut(bl.dependency);
+        if (gop.found_existing) continue;
+        const desc_copy = try alloc.dupe(u8, bl.description);
+        errdefer alloc.free(desc_copy);
+        const dep_copy = try alloc.dupe(u8, bl.dependency);
+        errdefer alloc.free(dep_copy);
+        try result.append(alloc, .{ .description = desc_copy, .dependency = dep_copy });
+    }
+    return try result.toOwnedSlice(alloc);
 }
 
 fn synthesizeSummary(parts: [][]const u8, alloc: std.mem.Allocator) ![]const u8 {
@@ -668,6 +738,7 @@ fn synthesizeSummary(parts: [][]const u8, alloc: std.mem.Allocator) ![]const u8 
     if (parts.len == 1) return alloc.dupe(u8, parts[0]);
 
     var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(alloc);
     for (parts, 0..) |part, i| {
         if (i > 0) {
             if (i == parts.len - 1) {
@@ -858,8 +929,8 @@ test "subagent state parsing" {
 }
 
 test "role system prompts non-empty" {
-    inline for (@typeInfo(SubAgentRole).Enum.fields) |field| {
-        const role: SubAgentRole = @enumFromInt(field.value);
+    inline for (@typeInfo(SubAgentRole).@"enum".field_values) |value| {
+        const role: SubAgentRole = @enumFromInt(value);
         try std.testing.expect(getRoleSystemPrompt(role).len > 0);
         try std.testing.expect(getRoleOutputContract(role).len > 0);
     }
@@ -888,7 +959,7 @@ test "merge results aggregates correctly" {
         .blockers = &.{"needs auth module -> auth.zig"},
     });
 
-    const merged = try scheduler.mergeResults();
+    var merged = try scheduler.mergeResults();
     defer merged.deinit(alloc);
 
     try std.testing.expect(merged.summary.len > 0);

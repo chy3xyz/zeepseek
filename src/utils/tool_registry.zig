@@ -52,18 +52,19 @@ pub const ToolResult = struct {
 
 pub const ToolRegistry = struct {
     arena: std.heap.ArenaAllocator,
+    backing_alloc: std.mem.Allocator,
     tools: std.StringHashMap(ToolDefinition),
 
     pub fn init(alloc: std.mem.Allocator) !*ToolRegistry {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        errdefer arena.deinit();
-        const a = arena.allocator();
+        const registry = try alloc.create(ToolRegistry);
+        errdefer alloc.destroy(registry);
 
-        var registry = try a.create(ToolRegistry);
-        registry.* = .{
-            .arena = arena,
-            .tools = std.StringHashMap(ToolDefinition).init(a),
-        };
+        registry.arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer registry.arena.deinit();
+        registry.backing_alloc = alloc;
+
+        const a = registry.arena.allocator();
+        registry.tools = std.StringHashMap(ToolDefinition).init(a);
 
         try registry.registerBuiltins();
 
@@ -197,7 +198,9 @@ pub const ToolRegistry = struct {
     }
 
     pub fn deinit(self: *ToolRegistry) void {
+        const alloc = self.backing_alloc;
         self.arena.deinit();
+        alloc.destroy(self);
     }
 
     pub fn register(self: *ToolRegistry, tool: ToolDefinition) !void {
@@ -209,11 +212,22 @@ pub const ToolRegistry = struct {
     }
 
     pub fn listTools(self: *const ToolRegistry) []const ToolDefinition {
-        return self.tools.values();
+        return self.collectTools();
     }
 
     pub fn listForPrompt(self: *const ToolRegistry) []const ToolDefinition {
-        return self.tools.values();
+        return self.collectTools();
+    }
+
+    fn collectTools(self: *const ToolRegistry) []const ToolDefinition {
+        const a = @constCast(&self.arena).allocator();
+        const result = a.alloc(ToolDefinition, self.tools.count()) catch return &.{};
+        var iter = self.tools.iterator();
+        var i: usize = 0;
+        while (iter.next()) |entry| : (i += 1) {
+            result[i] = entry.value_ptr.*;
+        }
+        return result;
     }
 
     pub fn checkSandbox(self: *const ToolRegistry, name: []const u8, sb: *sandbox_mod.Sandbox) bool {

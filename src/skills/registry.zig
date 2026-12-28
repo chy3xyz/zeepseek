@@ -48,6 +48,7 @@ pub const SkillRegistry = struct {
             a.free(cmd.handler);
         }
         a.free(skill.commands);
+        for (skill.tools) |tool| a.free(tool);
         a.free(skill.tools);
         if (skill.config_schema) |cs| {
             a.free(cs);
@@ -367,6 +368,7 @@ test "skill registry register builtin skills" {
 
     var builtin_skills = @import("builtin.zig").BuiltinSkills{};
     const skills = try builtin_skills.loadAll(alloc);
+    defer builtin_skills.freeAll(alloc, skills);
     for (skills) |*skill| {
         try registry.registerSkill(skill);
     }

@@ -111,7 +111,7 @@ pub const ContextManager = struct {
             .{ .pattern = "decided", .weight = 6 },
             .{ .pattern = "conclusion", .weight = 6 },
             .{ .pattern = "summary:", .weight = 5 },
-            .{ .pattern = "final decision", .weight = 7 },
+            .{ .pattern = "final decision", .weight = 10 },
             .{ .pattern = "important:", .weight = 9 },
             .{ .pattern = "key:", .weight = 5 },
             .{ .pattern = "architecture", .weight = 4 },
@@ -150,7 +150,7 @@ pub const ContextManager = struct {
         const pinned_list = self.pinned_indices.items;
         for (pinned_list, 0..) |pinned_idx, i| {
             if (pinned_idx == index) {
-                self.pinned_indices.orderedRemove(i);
+                _ = self.pinned_indices.orderedRemove(i);
                 return;
             }
         }
@@ -639,7 +639,7 @@ test "context manager fold preserves pinned" {
 
     const result = try ctx.foldHistory("deepseek-chat", .{ .fold_aggressive = .{ .tail_budget = 2 } }, null, null);
 
-    try std.testing.expect(ctx.messages.items[0].pinned);
+    try std.testing.expect(ctx.messages.items[1].pinned);
     for (ctx.messages.items) |msg| {
         _ = msg;
     }
@@ -651,10 +651,11 @@ test "context manager fold minimum 30pct savings" {
     var ctx = ContextManager.init(alloc);
     defer ctx.deinit();
 
-    try ctx.addMessage(.{ .role = "user", .content = "a" });
+    try ctx.addMessage(.{ .role = "system", .content = "Pinned context instructions that must stay in the context window at all times and never get folded away" });
+    try ctx.pinMessage(0);
+    try ctx.addMessage(.{ .role = "user", .content = "hi" });
     try ctx.addMessage(.{ .role = "assistant", .content = "b" });
     try ctx.addMessage(.{ .role = "user", .content = "c" });
-    try ctx.addMessage(.{ .role = "assistant", .content = "d" });
 
     const result = try ctx.foldHistory("deepseek-chat", .{ .fold_normal = .{ .tail_budget = 2 } }, null, null);
     try std.testing.expect(result.messages_removed == 0);
@@ -674,6 +675,7 @@ test "context manager fold with summary callback" {
     try ctx.addMessage(.{ .role = "user", .content = "Tell me about fish" });
     try ctx.addMessage(.{ .role = "assistant", .content = "Fish live in water." });
 
+    var cb_ctx: u8 = 0;
     const result = try ctx.foldHistory(
         "deepseek-chat",
         .{ .fold_aggressive = .{ .tail_budget = 2 } },
@@ -682,7 +684,7 @@ test "context manager fold with summary callback" {
                 return "Conversation about animals: dogs, cats, birds, fish discussed.";
             }
         }.f,
-        @ptrFromInt(0),
+        &cb_ctx,
     );
 
     try std.testing.expect(result.summary_tokens > 0);

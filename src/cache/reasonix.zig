@@ -188,7 +188,6 @@ pub const Reasonix = struct {
             if (self.isExpired(entry)) {
                 self.evictEntry(entry, true);
                 self.hot_stats.misses += 1;
-                self.cold_stats.misses += 1;
                 return null;
             }
             self.lirsAccessHot(key);
@@ -200,7 +199,6 @@ pub const Reasonix = struct {
         if (self.cold.get(key)) |entry| {
             if (self.isExpired(entry)) {
                 self.evictEntry(entry, false);
-                self.hot_stats.misses += 1;
                 self.cold_stats.misses += 1;
                 return null;
             }
@@ -211,7 +209,6 @@ pub const Reasonix = struct {
         }
 
         self.hot_stats.misses += 1;
-        self.cold_stats.misses += 1;
         return null;
     }
 
@@ -522,7 +519,8 @@ pub const Reasonix = struct {
         }
 
         const max_tokens = @max(tokens_a, tokens_b);
-        const token_sim = 1.0 - (@as(f64, @floatFromInt(@abs(tokens_a - tokens_b))) / @as(f64, @floatFromInt(max_tokens)));
+        const diff: usize = if (tokens_a >= tokens_b) tokens_a - tokens_b else tokens_b - tokens_a;
+        const token_sim = 1.0 - (@as(f64, @floatFromInt(diff)) / @as(f64, @floatFromInt(max_tokens)));
         const char_sim = @as(f64, @floatFromInt(shared)) / @as(f64, @floatFromInt(@max(a.len, b.len)));
 
         return (token_sim * 0.6 + char_sim * 0.4);
@@ -632,7 +630,7 @@ test "reasonix put with ttl" {
     try std.testing.expect(result != null);
 
     reasonix.clock += 2;
-    _ = reasonix.putWithTTL("clocked", "value", 1);
+    try reasonix.putWithTTL("clocked", "value", 1);
 
     const clocked_result = reasonix.get("clocked");
     try std.testing.expect(clocked_result != null);
@@ -754,8 +752,11 @@ test "fold decision thresholds" {
         .fold_emergency = 0.95,
     };
 
+    const d_below = Reasonix.decideAfterUsageWithConfig(4999, 10000, false, custom_config);
+    try std.testing.expect(std.meta.activeTag(d_below) == .none);
+
     const d1 = Reasonix.decideAfterUsageWithConfig(5000, 10000, false, custom_config);
-    try std.testing.expect(std.meta.activeTag(d1) == .none);
+    try std.testing.expect(std.meta.activeTag(d1) == .fold_normal);
 
     const d2 = Reasonix.decideAfterUsageWithConfig(6000, 10000, false, custom_config);
     try std.testing.expect(std.meta.activeTag(d2) == .fold_normal);
@@ -786,7 +787,7 @@ test "reasonix cleanup expired" {
     try reasonix.put("permanent", "value");
 
     reasonix.clock += 10;
-    _ = reasonix.putWithTTL("clock_expired", "value", 1);
+    try reasonix.putWithTTL("clock_expired", "value", 1);
 
     const result = reasonix.get("expired");
     _ = result;
@@ -819,7 +820,7 @@ test "reasonix stats total hit rate" {
     _ = reasonix.get("missing");
 
     const stats2 = reasonix.getStats();
-    try std.testing.expectEqual(@as(f64, 0.666), stats2.totalHitRate());
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), stats2.totalHitRate(), 0.001);
 }
 
 test "reasonix cold tier tracking" {

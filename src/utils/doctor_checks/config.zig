@@ -101,7 +101,9 @@ fn failResult(a: std.mem.Allocator, err: anyerror) doctor.CheckResult {
 }
 
 test "maskKey: short key returns sk-***" {
-    try std.testing.expectEqualStrings("sk-***", try maskKey(std.testing.allocator, "short"));
+    const out = try maskKey(std.testing.allocator, "short");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("sk-***", out);
 }
 
 test "maskKey: long key masks middle" {

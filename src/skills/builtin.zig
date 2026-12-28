@@ -173,9 +173,45 @@ pub const BuiltinSkills = struct {
 
     pub fn loadAll(self: *const BuiltinSkills, alloc: std.mem.Allocator) ![]Skill {
         var skills = try alloc.alloc(skill_mod.Skill, 3);
+        var loaded: usize = 0;
+        errdefer {
+            for (skills[0..loaded]) |*s| freeSkill(alloc, s);
+            alloc.free(skills);
+        }
         skills[0] = try self.getDesignReview(alloc);
+        loaded += 1;
         skills[1] = try self.getInvestigate(alloc);
+        loaded += 1;
         skills[2] = try self.getHealth(alloc);
+        loaded += 1;
         return skills;
+    }
+
+    pub fn freeAll(_: *const BuiltinSkills, alloc: std.mem.Allocator, skills: []Skill) void {
+        for (skills) |*s| freeSkill(alloc, s);
+        alloc.free(skills);
+    }
+
+    pub fn freeSkill(alloc: std.mem.Allocator, skill: *const Skill) void {
+        alloc.free(skill.name);
+        alloc.free(skill.display_name);
+        alloc.free(skill.description);
+        alloc.free(skill.version);
+        alloc.free(skill.author);
+        for (skill.commands) |cmd| {
+            alloc.free(cmd.name);
+            alloc.free(cmd.description);
+            alloc.free(cmd.usage);
+            alloc.free(cmd.handler);
+        }
+        alloc.free(skill.commands);
+        for (skill.tools) |tool| alloc.free(tool);
+        alloc.free(skill.tools);
+        if (skill.config_schema) |cs| alloc.free(cs);
+        for (skill.prompts) |prompt| {
+            alloc.free(prompt.name);
+            alloc.free(prompt.template);
+        }
+        alloc.free(skill.prompts);
     }
 };

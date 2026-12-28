@@ -147,11 +147,15 @@ fn execToolBridge(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, a
         };
     }
 
-    // Route through the repo's shared tool implementations (file/git/shell/web).
-    // Note: `ToolResult.output` / `err_msg` may be static literals or arena-owned
-    // per repo convention (TUI callers do not free them either); we copy what we
-    // return and never free the originals to avoid double-free / free-of-literal.
-    const res = tools_mod.executeTool(alloc, null, cwd, .{
+    // Route through the repo's shared tool implementations using a temporary
+    // arena so all heap buffers allocated inside tools (output strings, err_msg
+    // allocations, arg maps) are reclaimed by `arena.deinit()`. Returned output
+    // is duplicated into `alloc` before the arena is freed, and string literals
+    // are never passed to free.
+    var temp_arena = std.heap.ArenaAllocator.init(alloc);
+    defer temp_arena.deinit();
+    const ta = temp_arena.allocator();
+    const res = tools_mod.executeTool(ta, null, cwd, .{
         .index = 0,
         .name = name,
         .arguments = args_json,
@@ -231,8 +235,8 @@ pub fn evaluateRuleSet(rs: *const rules_mod.RuleSet, tool_name: []const u8, args
     var target: []const u8 = args_json;
 
     var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, args_json, .{}) catch null;
+    defer if (parsed) |*p| p.deinit();
     if (parsed) |*p| {
-        defer p.deinit();
         if (p.value == .object) {
             for ([_][]const u8{ "command", "path", "url" }) |key| {
                 if (p.value.object.get(key)) |kv| {
@@ -435,4 +439,70 @@ test "tool schemas added by bridge are valid JSON objects" {
     var p2 = try std.json.parseFromSlice(std.json.Value, alloc, toolbox_catalog.TOOLBOX_TOOL_SCHEMA, .{});
     defer p2.deinit();
     try std.testing.expect(p2.value == .object);
+}
+
+const shell_mod = @import("cli/shell.zig");
+const clipboard_mod = @import("utils/clipboard.zig");
+const doctor_mod = @import("utils/doctor.zig");
+const instructions_mod = @import("utils/project_instructions.zig");
+
+fn copyBridge(alloc: std.mem.Allocator, io: std.Io, text: []const u8) anyerror!void {
+    try clipboard_mod.copyText(alloc, io, text);
+}
+
+fn doctorBridge(alloc: std.mem.Allocator, io: std.Io, model: []const u8, endpoint: []const u8) anyerror![]u8 {
+    const api_key_owned = (try resolveReviewerApiKey(alloc, io)) orelse try alloc.dupe(u8, "");
+    defer alloc.free(api_key_owned);
+    const home = std.c.getenv("HOME");
+    const data_dir = if (home) |h| try std.fmt.allocPrint(alloc, "{s}/.zeepseek", .{std.mem.span(h)}) else try alloc.dupe(u8, ".zeepseek");
+    defer alloc.free(data_dir);
+    var report = doctor_mod.runAll(&.{
+        .allocator = alloc,
+        .io = io,
+        .api_key = api_key_owned,
+        .provider = "deepseek",
+        .model = model,
+        .endpoint = endpoint,
+        .data_dir = data_dir,
+    });
+    defer report.deinit(alloc);
+    return try report.render(alloc);
+}
+
+/// Build the full tools JSON array (built-in + MCP + toolbox + subagent) for `Shell`.
+pub fn buildFullToolsJson(alloc: std.mem.Allocator) ![]u8 {
+    if (ask_mod.extra_tools_json_items) |items| {
+        if (items.len > 0) {
+            return std.fmt.allocPrint(alloc, "[{s},{s}]", .{ ask_mod.TOOLS_JSON[1 .. ask_mod.TOOLS_JSON.len - 1], items });
+        }
+    }
+    return alloc.dupe(u8, ask_mod.TOOLS_JSON);
+}
+
+/// Build combined extra instructions (AGENTS.md + toolbox menu) for inline shell.
+pub fn buildShellExtraInstructions(alloc: std.mem.Allocator, io: std.Io) []u8 {
+    var parts = std.ArrayList(u8).empty;
+    const cwd_z: [:0]u8 = std.process.currentPathAlloc(io, alloc) catch alloc.dupeSentinel(u8, ".", 0) catch return alloc.dupe(u8, "") catch unreachable;
+    defer alloc.free(cwd_z);
+    var home: ?[]const u8 = null;
+    if (std.c.getenv("HOME")) |h| home = std.mem.span(h);
+    if (instructions_mod.collectStartup(alloc, io, cwd_z, home, .{})) |instr| {
+        parts.appendSlice(alloc, instr) catch {};
+        alloc.free(instr);
+    } else |_| {}
+    if (ask_mod.system_prompt_extra) |menu| {
+        parts.appendSlice(alloc, "\n\n") catch {};
+        parts.appendSlice(alloc, menu) catch {};
+    }
+    return parts.toOwnedSlice(alloc) catch alloc.dupe(u8, "") catch unreachable;
+}
+
+pub fn makeShellHooks(tools_json: ?[]const u8) shell_mod.Hooks {
+    return .{
+        .exec_tool_fn = execToolBridge,
+        .review_fn = reviewBridge,
+        .copy_fn = copyBridge,
+        .doctor_fn = doctorBridge,
+        .tools_json = tools_json,
+    };
 }

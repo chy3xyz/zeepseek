@@ -230,6 +230,19 @@ pub const RuleSet = struct {
             };
             if (pat_ok) matched = rule.mode;
         }
+        if (is_shell and hasShellChain(target)) {
+            var seg_it = std.mem.tokenizeAny(u8, target, ";&|\n\r");
+            while (seg_it.next()) |raw_seg| {
+                const seg = std.mem.trim(u8, raw_seg, " \t");
+                if (seg.len == 0) continue;
+                for (self.rules.items) |rule| {
+                    if (rule.mode != .deny) continue;
+                    const tool_ok = std.mem.eql(u8, rule.tool, norm) or std.mem.eql(u8, rule.tool, "*");
+                    if (!tool_ok) continue;
+                    if (wildcardMatch(rule.pattern, seg)) return .deny;
+                }
+            }
+        }
         if (matched) |m| return m;
 
         var granted = false;
@@ -363,6 +376,19 @@ test "shell allow protected against chains while deny matches chains" {
     try rs2.addRule("shell", "*git push*", .deny);
     try std.testing.expectEqual(Mode.deny, rs2.evaluate("shell", "git status && git push origin main"));
     try std.testing.expectEqual(Mode.ask, rs2.evaluate("shell", "git status"));
+}
+
+test "chained shell commands cannot evade narrow deny rules" {
+    const alloc = std.testing.allocator;
+    var rs = RuleSet.init(alloc);
+    defer rs.deinit();
+
+    try rs.addRule("shell", "git *", .allow);
+    try rs.addRule("shell", "git push *", .deny);
+    try std.testing.expectEqual(Mode.allow, rs.evaluate("shell", "git status"));
+    try std.testing.expectEqual(Mode.deny, rs.evaluate("shell", "git status && git push origin main"));
+    try std.testing.expectEqual(Mode.deny, rs.evaluate("shell", "ls; git push origin main"));
+    try std.testing.expectEqual(Mode.ask, rs.evaluate("shell", "npm test"));
 }
 
 test "wildcard rule matches paths and ask rules" {

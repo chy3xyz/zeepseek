@@ -183,7 +183,13 @@ pub const ManifestParser = struct {
 
     fn parseJson(self: *ManifestParser, content: []const u8) !Skill {
         var raw = ManifestRaw{};
-        try self.parseJsonValue(content, 0, &raw);
+        defer {
+            const tmp_strings = [_]?[]const u8{ raw.name, raw.display_name, raw.description, raw.version, raw.author, raw.config_schema };
+            for (tmp_strings) |s| {
+                if (s) |str| self.allocator.free(str);
+            }
+        }
+        _ = try self.parseJsonValue(content, 0, &raw);
         return try self.buildSkill(raw);
     }
 
@@ -372,7 +378,9 @@ test "manifest parser json basic" {
     defer {
         alloc.free(skill.name);
         alloc.free(skill.display_name);
+        alloc.free(skill.description);
         alloc.free(skill.version);
+        alloc.free(skill.author);
     }
 
     try std.testing.expectEqualSlices(u8, "json-skill", skill.name);

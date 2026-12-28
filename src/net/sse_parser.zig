@@ -1,8 +1,7 @@
 const std = @import("std");
-const array_list = std.array_list;
 
 pub const SSEParser = struct {
-    buf: std.ArrayList(u8) = .{},
+    buf: std.ArrayList(u8) = .empty,
     pos: usize = 0,
     alloc: std.mem.Allocator,
 
@@ -33,96 +32,69 @@ pub const SSEParser = struct {
     }
 
     pub fn extractThinkingContent(allocator: std.mem.Allocator, data: []const u8) !?[]const u8 {
-        var start_idx: ?usize = null;
-        var end_idx: ?usize = null;
-        var i: usize = 0;
+        return extractJsonStringField(allocator, data, "\"reasoning_content\"");
+    }
 
+    fn extractJsonStringField(allocator: std.mem.Allocator, data: []const u8, key: []const u8) !?[]const u8 {
+        var i: usize = 0;
         while (i < data.len) : (i += 1) {
-            if (i + 18 <= data.len and std.mem.eql(u8, data[i..i+18], "\"reasoning_content\"")) {
-                i += 18;
-                while (i < data.len and (data[i] == ' ' or data[i] == ':')) : (i += 1) {}
+            if (i + key.len <= data.len and std.mem.eql(u8, data[i .. i + key.len], key)) {
+                i += key.len;
+                while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\r' or data[i] == '\n')) : (i += 1) {}
+                if (i < data.len and data[i] == ':') i += 1;
+                while (i < data.len and (data[i] == ' ' or data[i] == '\t' or data[i] == '\r' or data[i] == '\n')) : (i += 1) {}
                 if (i < data.len and data[i] == '"') {
                     i += 1;
-                    start_idx = i;
+                    const value_start = i;
                     while (i < data.len and data[i] != '"') : (i += 1) {
                         if (data[i] == '\\' and i + 1 < data.len) i += 1;
                     }
-                    end_idx = i;
-                    break;
+                    return try unescapeJsonString(allocator, data[value_start..i]);
                 }
             }
         }
-
-        if (start_idx == null or end_idx == null) return null;
-        return try unescapeJsonString(allocator, data[start_idx.?..end_idx.?]);
+        return null;
     }
 
     fn unescapeJsonString(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-        var result = std.ArrayList(u8).init(allocator);
-        errdefer result.deinit();
+        var result: std.ArrayList(u8) = .empty;
+        errdefer result.deinit(allocator);
         var i: usize = 0;
         while (i < input.len) : (i += 1) {
             if (input[i] == '\\' and i + 1 < input.len) {
                 i += 1;
                 switch (input[i]) {
-                    '"' => try result.append('"'),
-                    '\\' => try result.append('\\'),
-                    'n' => try result.append('\n'),
-                    'r' => try result.append('\r'),
-                    't' => try result.append('\t'),
+                    '"' => try result.append(allocator, '"'),
+                    '\\' => try result.append(allocator, '\\'),
+                    'n' => try result.append(allocator, '\n'),
+                    'r' => try result.append(allocator, '\r'),
+                    't' => try result.append(allocator, '\t'),
                     else => {
-                        try result.append('\\');
-                        try result.append(input[i]);
+                        try result.append(allocator, '\\');
+                        try result.append(allocator, input[i]);
                     },
                 }
             } else {
-                try result.append(input[i]);
+                try result.append(allocator, input[i]);
             }
         }
-        return result.toOwnedSlice();
+        return result.toOwnedSlice(allocator);
     }
 
     pub fn extractContentAndThinking(
         allocator: std.mem.Allocator,
         json_data: []const u8,
     ) !struct { content: []const u8, reasoning: ?[]const u8 } {
-        var content_result: ?[]const u8 = null;
-        var reasoning_result: ?[]const u8 = null;
-        var i: usize = 0;
-
-        while (i < json_data.len) : (i += 1) {
-            if (i + 9 <= json_data.len and std.mem.eql(u8, json_data[i..i+9], "\"content\":")) {
-                i += 9;
-                while (i < json_data.len and (json_data[i] == ' ' or json_data[i] == ':')) : (i += 1) {}
-                if (i < json_data.len and json_data[i] == '"') {
-                    i += 1;
-                    const value_start = i;
-                    while (i < json_data.len and json_data[i] != '"') : (i += 1) {
-                        if (json_data[i] == '\\' and i + 1 < json_data.len) i += 1;
-                    }
-                    content_result = try unescapeJsonString(allocator, json_data[value_start..i]);
-                }
-            }
-
-            if (i + 18 <= json_data.len and std.mem.eql(u8, json_data[i..i+18], "\"reasoning_content\":")) {
-                i += 18;
-                while (i < json_data.len and (json_data[i] == ' ' or json_data[i] == ':')) : (i += 1) {}
-                if (i < json_data.len and json_data[i] == '"') {
-                    i += 1;
-                    const value_start = i;
-                    while (i < json_data.len and json_data[i] != '"') : (i += 1) {
-                        if (json_data[i] == '\\' and i + 1 < json_data.len) i += 1;
-                    }
-                    reasoning_result = try unescapeJsonString(allocator, json_data[value_start..i]);
-                }
-            }
-        }
+        const content_result = try extractJsonStringField(allocator, json_data, "\"content\":");
+        errdefer if (content_result) |c| allocator.free(c);
+        const reasoning_result = try extractJsonStringField(allocator, json_data, "\"reasoning_content\":");
 
         return .{ .content = content_result orelse "", .reasoning = reasoning_result };
     }
 
     pub fn parse(self: *SSEParser, chunk: []const u8) ![]Event {
-        var events = array_list.AlignedManaged(Event, null).init(self.alloc);
+        var events: std.ArrayList(Event) = .empty;
+        errdefer events.deinit(self.alloc);
         var i: usize = 0;
 
         while (i < chunk.len) {
@@ -155,7 +127,7 @@ pub const SSEParser = struct {
 
             if (field.len == 0) {
                 if (self.buf.items.len > 0) {
-                    try events.append(.{ .message = .{
+                    try events.append(self.alloc, .{ .message = .{
                         .data = try self.alloc.dupe(u8, self.buf.items),
                     }});
                     self.buf.clearRetainingCapacity();
@@ -169,22 +141,22 @@ pub const SSEParser = struct {
                 }
                 try self.buf.appendSlice(self.alloc, value);
             } else if (std.mem.eql(u8, field, "event")) {
-                try events.append(.{ .message = .{
+                try events.append(self.alloc, .{ .message = .{
                     .event = try self.alloc.dupe(u8, value),
                     .data = try self.alloc.dupe(u8, self.buf.items),
                 }});
             } else if (std.mem.eql(u8, field, "id")) {
-                try events.append(.{ .message = .{
+                try events.append(self.alloc, .{ .message = .{
                     .id = try self.alloc.dupe(u8, value),
                 }});
             } else if (std.mem.eql(u8, field, "retry")) {
                 const retry = std.fmt.parseInt(u32, value, 10) catch 0;
-                try events.append(.{ .retry = retry });
+                try events.append(self.alloc, .{ .retry = retry });
             }
         }
 
-        try events.append(.{ .done = {} });
-        return events.toOwnedSlice();
+        try events.append(self.alloc, .{ .done = {} });
+        return events.toOwnedSlice(self.alloc);
     }
 };
 
@@ -194,7 +166,17 @@ test "sse parser basic" {
 
     const chunk = "data:hello world\n\n";
     const events = try parser.parse(chunk);
-    defer std.testing.allocator.free(events);
+    defer {
+        for (events) |ev| switch (ev) {
+            .message => |m| {
+                if (m.id) |id| std.testing.allocator.free(id);
+                if (m.event) |ev_name| std.testing.allocator.free(ev_name);
+                if (m.data.len > 0) std.testing.allocator.free(m.data);
+            },
+            else => {},
+        };
+        std.testing.allocator.free(events);
+    }
 
     try std.testing.expect(events.len > 0);
 }

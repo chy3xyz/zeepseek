@@ -1180,7 +1180,7 @@ test "TOOLS_JSON is valid JSON and defines expected tools" {
     var parsed = try parseTestValue(alloc, TOOLS_JSON);
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .array);
-    try std.testing.expectEqual(@as(usize, 11), parsed.value.array.items.len);
+    try std.testing.expectEqual(@as(usize, 12), parsed.value.array.items.len);
 
     var found_shell = false;
     var found_file_read = false;
@@ -1344,7 +1344,7 @@ test "multi-step tool loop emits assistant tool_calls and separate tool messages
     defer req1.deinit();
     try std.testing.expect(!req1.value.object.get("stream").?.bool);
     try std.testing.expectEqualStrings("auto", req1.value.object.get("tool_choice").?.string);
-    try std.testing.expectEqual(@as(usize, 11), req1.value.object.get("tools").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 12), req1.value.object.get("tools").?.array.items.len);
 
     var req2 = try parseTestValue(alloc, ctx.bodies.items[1]);
     defer req2.deinit();

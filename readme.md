@@ -8,7 +8,18 @@ export DEEPSEEK_API_KEY=sk-...
 ./zig-out/bin/zeepseek
 ```
 
-`Ctrl+C` quits. `/apikey` stores a key in `~/.zeepseek/apikey` when the environment variable is unset. Sessions live in `~/.zeepseek/sessions/`.
+## Inline terminal shell (default)
+
+Like `fx`, the default interface prints directly into your terminal's native scrollback instead of repainting a full-screen TUI — so scrolling, searching, and copy (including tmux) work normally.
+
+- **Streaming + thinking**: replies stream token-by-token; reasoning (`thinking`) prints in dim gray in real time. Press `Esc` or `Ctrl+C` during streaming to interrupt.
+- **Tools and permissions**: `ask`/`auto`/`full-access` permission modes (default `auto` uses permission rules + model safety review; `/permissions <mode>` switches). MCP tools from `mcp.json`, `toolbox` skills, and profile subagents work here too.
+- **Editing**: `Enter` sends, `Alt+Enter` or `Ctrl+J` adds a line, `↑`/`↓` recall history, `Tab` completes `/` commands, `Ctrl+C` on empty prompt clears / double-press quits, `Ctrl+D` quits.
+- **Slash commands**: `/help`, `/model`, `/think`, `/permissions`, `/compact`, `/copy`, `/status`, `/doctor`, `/save`, `/load`, `/clear`, `/new`, `/apikey`, `/exit`.
+- **Resume**: `zeepseek -c` (or `--continue`) resumes the latest session.
+- Legacy full-screen TUI remains available as `zeepseek --tui`.
+
+`/apikey <key>` stores a key in `~/.zeepseek/apikey` when the environment variable is unset. Inline sessions live in `~/.zeepseek/inline_sessions/`.
 
 The manual is the `docs/` tree. `zdoc docs` builds it, and `zdoc` serves it while you edit.
 

@@ -8,6 +8,8 @@ const keyspace = @import("keyspace.zig");
 pub const Keyspace = keyspace.Keyspace;
 pub const makeKey = keyspace.makeKey;
 
+extern "c" fn system(cmd: [*:0]const u8) c_int;
+
 pub const StoreOptions = struct {
     data_dir: []const u8 = ".zeepseek_data",
     hot_region_size: usize = 4 * 1024 * 1024,
@@ -122,7 +124,7 @@ test "store basic" {
         store.deinit();
         var rm_cmd: [1024:0]u8 = undefined;
         if (std.fmt.bufPrintSentinel(&rm_cmd, "rm -rf {s}", .{tmp_dir_z}, 0)) |cmd| {
-            _ = c.system(cmd.ptr);
+            _ = system(cmd.ptr);
         } else |_| {}
     }
 
@@ -135,7 +137,7 @@ test "store basic" {
     const val2 = store.get("test:key2");
     try std.testing.expectEqualSlices(u8, "world", val2.?);
 
-    store.delete("test:key1");
+    try store.delete("test:key1");
     try std.testing.expect(store.get("test:key1") == null);
 }
 
@@ -160,7 +162,7 @@ test "store checkpoint" {
         store.deinit();
         var rm_cmd: [1024:0]u8 = undefined;
         if (std.fmt.bufPrintSentinel(&rm_cmd, "rm -rf {s}", .{tmp_dir_z}, 0)) |cmd| {
-            _ = c.system(cmd.ptr);
+            _ = system(cmd.ptr);
         } else |_| {}
     }
 

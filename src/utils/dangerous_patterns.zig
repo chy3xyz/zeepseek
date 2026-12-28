@@ -22,8 +22,7 @@ pub const dangerous_patterns = [_]DangerousPattern{
     .{ .pattern = "dd if=", .description = "disk copy operation", .severity = .critical },
     .{ .pattern = "> /dev/sd", .description = "write to block device", .severity = .critical },
     .{ .pattern = ":(){ :|:& };:", .description = "fork bomb", .severity = .critical },
-    .{ .pattern = "curl | sh", .description = "pipe remote to shell", .severity = .critical },
-    .{ .pattern = "wget | sh", .description = "pipe remote to shell", .severity = .critical },
+    .{ .pattern = "| sh", .description = "pipe remote to shell", .severity = .critical },
     .{ .pattern = "bash -c", .description = "shell -c execution", .severity = .medium },
     .{ .pattern = "sh -c", .description = "shell -c execution", .severity = .medium },
     .{ .pattern = "kill -9 -1", .description = "kill all processes", .severity = .high },
@@ -35,7 +34,28 @@ pub const dangerous_patterns = [_]DangerousPattern{
     .{ .pattern = "systemctl disable", .description = "disable system service", .severity = .high },
 };
 
+fn hasPipeToShell(command: []const u8) bool {
+    const shells = [_][]const u8{ "bash", "zsh", "sh" };
+    for (command, 0..) |ch, i| {
+        if (ch != '|') continue;
+        var pos = i + 1;
+        while (pos < command.len and (command[pos] == ' ' or command[pos] == '\t')) pos += 1;
+        for (shells) |name| {
+            if (pos + name.len > command.len) continue;
+            if (!std.ascii.eqlIgnoreCase(command[pos .. pos + name.len], name)) continue;
+            const end = pos + name.len;
+            if (end == command.len or std.ascii.isWhitespace(command[end]) or command[end] == ';' or command[end] == '&') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 pub fn checkDangerousCommand(command: []const u8) ?DangerousPattern {
+    if (hasPipeToShell(command)) {
+        return .{ .pattern = "| sh", .description = "pipe remote to shell", .severity = .critical };
+    }
     for (dangerous_patterns) |p| {
         if (containsLower(command, p.pattern)) {
             return p;

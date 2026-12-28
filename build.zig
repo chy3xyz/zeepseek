@@ -56,6 +56,9 @@ pub fn build(b: *std.Build) void {
 
     const test_build = b.addTest(.{ .root_module = test_mod });
     const test_run = b.addRunArtifact(test_build);
+    // Use direct stdio inheritance instead of maker's `--listen=-` IPC server mode,
+    // which deadlocks in Zig 0.17.1 maker worker threads under a large test graph.
+    test_run.stdio = .inherit;
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&test_run.step);
 }

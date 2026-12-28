@@ -171,13 +171,15 @@ comptime {
 
 ### Adding New Tests
 
-When you create a new module with tests, add the import to `src/test_runner.zig`:
+When you create a new module with tests, register it inside the `test { ... }` block in `src/test_runner.zig`:
 
 ```zig
-const _my_module = @import("path/to/my_module.zig");
+test {
+    _ = @import("path/to/my_module.zig");
+}
 ```
 
-The underscore prefix suppresses the unused-import warning while still registering the tests.
+**IMPORTANT**: A top-level `const _x = @import(...)` outside `test` blocks is lazily ignored by Zig and does NOT run that file's tests (previously this hid stale tests and real bugs). Also do NOT change `test_run.stdio = .inherit` in `build.zig` back to `.zig_test` — maker's `--listen=-` IPC server mode deadlocks with this test graph in Zig 0.17.1.
 
 ### Test Patterns
 
@@ -258,7 +260,15 @@ Before destructive tool operations, the workspace is snapshotted in a hidden git
 
 ## Key Commands Inside the App
 
-These are slash commands available in the TUI input area:
+### Default Inline Shell (`zeepseek`)
+
+The default `zeepseek` invocation opens an inline scrollback shell (fx-style): conversation, thinking (dim/gray), and tool calls print directly into native terminal scrollback without full-screen redraws. Keys: `Enter` submit, `Alt+Enter`/`Ctrl+J` continuation line, `↑`/`↓` history, `Tab` complete slash command, `Esc`/`Ctrl+C` during streaming aborts the stream, `Ctrl+D` exits.
+
+Slash commands: `/help`, `/model [name]`, `/think`, `/permissions [ask|auto|full-access]`, `/compact`, `/copy`, `/status`, `/doctor`, `/save [name]`, `/load [name|last]` (sessions in `~/.zeepseek/inline_sessions/`), `/clear`, `/new`, `/apikey <key>`, `/exit` (`/quit`). Flag `-c`/`--continue` resumes latest session. When stdin is not a TTY, `zeepseek` reads a prompt from stdin and runs non-interactively.
+
+### Legacy Full-screen TUI (`zeepseek --tui`)
+
+Slash commands available in the legacy TUI (fallback only):
 
 | Command | Description |
 |---------|-------------|
@@ -302,8 +312,11 @@ Additional tools wired into `ask` via `cli_bridge.installAskCapabilities` (TUI d
 | `build.zig.zon` | Package manifest — dependency URLs and hashes |
 | `src/zeepseek_c.h` | C header for `translateC` (POSIX + sandbox APIs) |
 | `src/test_runner.zig` | Aggregates all inline tests for `zig build test` |
-| `src/main.zig` | Process entry point — dispatches `ask`, `--serve`, or TUI |
-| `src/ui/app.zig` | TUI root Model, Update, View |
+| `src/main.zig` | Process entry point — default starts inline shell; dispatches `ask`, `--tui`, `--serve` |
+| `src/ui/app.zig` | Legacy full-screen TUI (fallback via `zeepseek --tui` only) |
+| `src/cli/shell.zig` | **Default interactive UI** — fx-style inline scrollback shell |
+| `src/cli/chat_stream.zig` | Streaming SSE client with `tools` enabled (`streamChat`, `SseAccumulator`) |
+| `src/cli/line_editor.zig` | Raw-mode single-line editor + `RawMode` termios guard |
 | `src/cli/ask.zig` + `src/cli_bridge.zig` | Non-interactive agent loop and bridges to tools/reviewer |
 | `src/utils/project_instructions.zig`, `src/utils/permission_rules.zig`, `src/utils/action_reviewer.zig` | Project AGENTS.md loading, permission rule engine, model safety review |
 | `src/utils/toolbox.zig` | Prompt-cache-friendly on-demand capability menu (`open`/`search`) |

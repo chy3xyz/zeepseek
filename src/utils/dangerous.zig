@@ -12,13 +12,33 @@ pub const patterns = [_]DangerousPattern{
     .{ .pattern = "mkfs", .description = "Format filesystem", .severity = .critical },
     .{ .pattern = "chmod 777", .description = "World-writable", .severity = .high },
     .{ .pattern = "DROP TABLE", .description = "SQL drop", .severity = .high },
-    .{ .pattern = "curl.*\\| sh", .description = "Pipe to shell", .severity = .critical },
-    .{ .pattern = "wget.*\\| sh", .description = "Pipe to shell", .severity = .critical },
+    .{ .pattern = "| sh", .description = "Pipe to shell", .severity = .critical },
     .{ .pattern = "sed -i", .description = "In-place edit", .severity = .medium },
     .{ .pattern = "> /etc/", .description = "Write system dir", .severity = .high },
 };
 
+pub fn hasPipeToShell(cmd: []const u8) bool {
+    const shells = [_][]const u8{ "bash", "zsh", "sh" };
+    for (cmd, 0..) |ch, i| {
+        if (ch != '|') continue;
+        var pos = i + 1;
+        while (pos < cmd.len and (cmd[pos] == ' ' or cmd[pos] == '\t')) pos += 1;
+        for (shells) |name| {
+            if (pos + name.len > cmd.len) continue;
+            if (!std.ascii.eqlIgnoreCase(cmd[pos .. pos + name.len], name)) continue;
+            const end = pos + name.len;
+            if (end == cmd.len or std.ascii.isWhitespace(cmd[end]) or cmd[end] == ';' or cmd[end] == '&') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 pub fn checkDangerous(cmd: []const u8) ?DangerousPattern {
+    if (hasPipeToShell(cmd)) {
+        return .{ .pattern = "| sh", .description = "Pipe to shell", .severity = .critical };
+    }
     for (patterns) |p| {
         if (std.mem.indexOf(u8, cmd, p.pattern) != null) return p;
     }

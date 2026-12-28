@@ -27,7 +27,8 @@ pub const ApprovalMode = enum {
 pub const CommandValidator = struct {
     restricted: []const []const u8 = &.{
         "&&", "||", ";", "&>", "<>", "<<", "<<<", ">>",
-        "| sh", "|bash", "eval ", "exec ", "source ",
+        "| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh", "| dash", "|dash",
+        "eval ", "exec ", "source ",
         "sudo ", "su ", "doas ",
         "mkfs", "dd if=", "chmod 777",
     },
@@ -62,25 +63,24 @@ pub const Sandbox = struct {
 
     pub fn init(policy: Policy, allowed_paths: []const []const u8) !*Sandbox {
         const alloc = std.heap.page_allocator;
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        errdefer arena.deinit();
-        const a = arena.allocator();
+        const sandbox = try alloc.create(Sandbox);
+        errdefer alloc.destroy(sandbox);
+
+        sandbox.arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer sandbox.arena.deinit();
+        const a = sandbox.arena.allocator();
 
         const effective_policy = if (policy == .none) Policy.host() else policy;
-        var owned_allowed = try a.alloc([]const u8, allowed_paths.len);
+        const owned_allowed = try a.alloc([]const u8, allowed_paths.len);
         for (allowed_paths, 0..) |p, i| {
             owned_allowed[i] = try a.dupe(u8, p);
         }
 
-        var sandbox = try a.create(Sandbox);
-        sandbox.* = .{
-            .policy = effective_policy,
-            .arena = arena,
-            .denied_paths = &.{},
-            .allowed_paths = owned_allowed,
-            .seatbelt_handle = null,
-            .landlock_fd = -1,
-        };
+        sandbox.policy = effective_policy;
+        sandbox.denied_paths = &.{};
+        sandbox.allowed_paths = owned_allowed;
+        sandbox.seatbelt_handle = null;
+        sandbox.landlock_fd = -1;
 
         try sandbox.initPlatform();
 
@@ -208,6 +208,7 @@ pub const Sandbox = struct {
 
     pub fn deinit(self: *Sandbox) void {
         self.arena.deinit();
+        std.heap.page_allocator.destroy(self);
     }
 
     pub fn allowShell(self: *Sandbox, cmd: []const u8) bool {
@@ -297,7 +298,7 @@ pub const Sandbox = struct {
 };
 
 test "sandbox allowFileRead default prompt" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator.*);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     var sb = Sandbox{
@@ -318,7 +319,7 @@ test "sandbox allowFileRead default prompt" {
 }
 
 test "sandbox allowFileWrite denies system paths" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator.*);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     var sb = Sandbox{
@@ -338,7 +339,7 @@ test "sandbox allowFileWrite denies system paths" {
 }
 
 test "sandbox subagent concurrency limit" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator.*);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     var sb = Sandbox{
@@ -361,7 +362,7 @@ test "sandbox subagent concurrency limit" {
 }
 
 test "sandbox mode transitions" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator.*);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     var sb = Sandbox{
@@ -429,8 +430,11 @@ test "command validator edge cases" {
     try validator.validate("x=1");
     try validator.validate("echo hello world");
     try validator.validate("export FOO=bar");
-    try validator.validate("cd /home/user");
-    try validator.validate("cd ~/projects");
+    try validator.validate("cd src");
+    try validator.validate("cd ./build");
+    // Absolute/home directory escapes outside the workspace are blocked by sandbox policy.
+    try std.testing.expectError(error.RestrictedCommand, validator.validate("cd /home/user"));
+    try std.testing.expectError(error.RestrictedCommand, validator.validate("cd ~/projects"));
 }
 
 test "seatbelt profile avoids scheme true literal" {
@@ -444,7 +448,7 @@ test "seatbelt profile avoids scheme true literal" {
 }
 
 test "sandbox allowShell uses command validator" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator.*);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     var sb = Sandbox{
@@ -473,7 +477,7 @@ test "sandbox allowShell uses command validator" {
 }
 
 test "sandbox allowShellWithPolicyCheck" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator.*);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     var sb = Sandbox{

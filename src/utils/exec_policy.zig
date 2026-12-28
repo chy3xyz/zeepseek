@@ -32,20 +32,21 @@ pub const ToolPermission = struct {
 
 pub const ExecPolicy = struct {
     arena: std.heap.ArenaAllocator,
+    backing_alloc: std.mem.Allocator,
     permissions: std.StringHashMap(ToolPermission),
     config_entries: std.StringHashMap(ApprovalMode),
 
     pub fn init(alloc: std.mem.Allocator) !*ExecPolicy {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        errdefer arena.deinit();
-        const a = arena.allocator();
+        const policy = try alloc.create(ExecPolicy);
+        errdefer alloc.destroy(policy);
 
-        var policy = try a.create(ExecPolicy);
-        policy.* = .{
-            .arena = arena,
-            .permissions = std.StringHashMap(ToolPermission).init(a),
-            .config_entries = std.StringHashMap(ApprovalMode).init(a),
-        };
+        policy.arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer policy.arena.deinit();
+        policy.backing_alloc = alloc;
+
+        const a = policy.arena.allocator();
+        policy.permissions = std.StringHashMap(ToolPermission).init(a);
+        policy.config_entries = std.StringHashMap(ApprovalMode).init(a);
 
         try policy.initDefaults();
 
@@ -82,7 +83,9 @@ pub const ExecPolicy = struct {
     }
 
     pub fn deinit(self: *ExecPolicy) void {
+        const alloc = self.backing_alloc;
         self.arena.deinit();
+        alloc.destroy(self);
     }
 
     pub fn canExecute(self: *ExecPolicy, tool_name: []const u8) ApprovalMode {
@@ -152,21 +155,27 @@ pub const ExecPolicy = struct {
     }
 
     pub fn persistToConfig(self: *ExecPolicy, alloc: std.mem.Allocator) ![]const u8 {
-        var buf = std.ArrayList(u8).init(alloc);
-        defer buf.deinit();
-        const w = buf.writer();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
 
-        try w.writeAll("# Tool execution policies\n");
+        try buf.appendSlice(alloc, "# Tool execution policies\n");
         var iter = self.config_entries.iterator();
         while (iter.next()) |entry| {
-            try w.print("tool.{s}.mode={s}\n", .{ entry.key_ptr.*, entry.value_ptr.toString() });
+            try buf.print(alloc, "tool.{s}.mode={s}\n", .{ entry.key_ptr.*, entry.value_ptr.toString() });
         }
 
-        return try buf.toOwnedSlice();
+        return try buf.toOwnedSlice(alloc);
     }
 
     pub fn listPermissions(self: *const ExecPolicy) []const ToolPermission {
-        return self.permissions.values();
+        const a = @constCast(&self.arena).allocator();
+        const result = a.alloc(ToolPermission, self.permissions.count()) catch return &.{};
+        var iter = self.permissions.iterator();
+        var i: usize = 0;
+        while (iter.next()) |entry| : (i += 1) {
+            result[i] = entry.value_ptr.*;
+        }
+        return result;
     }
 
     pub fn checkDangerous(self: *ExecPolicy, command: []const u8) ?dangerous_patterns.DangerousPattern {

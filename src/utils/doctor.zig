@@ -42,7 +42,7 @@ pub const Ctx = struct {
 pub const Summary = struct { pass: usize, warn: usize, fail: usize };
 
 pub const Report = struct {
-    results: []CheckResult,
+    results: []const CheckResult,
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         for (self.results) |r| {

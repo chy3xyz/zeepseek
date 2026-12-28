@@ -39,6 +39,8 @@ const doctor = @import("../utils/doctor.zig");
 const session_catalog = @import("../storage/session_catalog.zig");
 const journal_mod = @import("../storage/journal.zig");
 const side_git_mod = @import("../workspace/side_git.zig");
+const project_instructions_mod = @import("../utils/project_instructions.zig");
+const tool_result_store_mod = @import("../tools/tool_result_store.zig");
 const rsi_mod = @import("../rsi/mod.zig");
 const localeFromEnvlang = @import("../i18n/strings.zig").localeFromEnvlang;
 
@@ -896,6 +898,9 @@ pub const App = struct {
     tool_prompt_body: ?[]u8 = null,
     journal: ?journal_mod.Journal = null,
     side_git: ?side_git_mod.SideGit = null,
+    instr_prompt: ?[]u8 = null,
+    sys_prompt_with_instr: ?[]u8 = null,
+    instr_tracker: ?project_instructions_mod.Tracker = null,
     rsi_engine: ?rsi_mod.Engine = null,
     rsi_full: ?[]u8 = null,
     scheduler: ?subagent_mod.SubAgentScheduler = null,
@@ -1057,6 +1062,12 @@ pub const App = struct {
             self.slash_output_data = null;
         }
         if (self.detail_title_buf) |t| self.alloc.free(t);
+        if (self.instr_prompt) |s| self.alloc.free(s);
+        self.instr_prompt = null;
+        if (self.sys_prompt_with_instr) |s| self.alloc.free(s);
+        self.sys_prompt_with_instr = null;
+        if (self.instr_tracker) |*t| t.deinit();
+        self.instr_tracker = null;
 
         // Free subsystems
         if (self.subsystems_initialized) {
@@ -2064,6 +2075,10 @@ pub const App = struct {
     }
 
     fn recordToolResult(self: *App, name: []const u8, args: []const u8) void {
+        if (std.mem.eql(u8, name, "read_tool_result")) {
+            self.recordReadToolResult(name, args);
+            return;
+        }
         const cwd_ptr = std.c.getenv("PWD") orelse ".";
         const cwd = std.mem.sliceTo(cwd_ptr, 0);
         const result = self.executeToolCall(name, args, cwd);
@@ -2072,8 +2087,44 @@ pub const App = struct {
         self.tool_result_buf.appendSlice(self.alloc, "Tool ") catch {};
         self.tool_result_buf.appendSlice(self.alloc, name) catch {};
         self.tool_result_buf.appendSlice(self.alloc, " result:\n") catch {};
-        self.tool_result_buf.appendSlice(self.alloc, result) catch {};
+        self.appendOffloadedIfLarge(name, result);
         self.tool_result_buf.appendSlice(self.alloc, "\n\n") catch {};
+        self.appendNestedProjectInstructions(name, args);
+    }
+
+    fn recordReadToolResult(self: *App, name: []const u8, args: []const u8) void {
+        const dir = tool_result_store_mod.defaultStoreDir(self.alloc) catch {
+            self.onToolOutput(name, "Error: cannot resolve tool results directory", false);
+            return;
+        };
+        defer self.alloc.free(dir);
+        var sr = tool_result_store_mod.executeReadToolResult(self.alloc, self.io, dir, args) catch {
+            self.onToolOutput(name, "Error: failed to read stored result", false);
+            return;
+        };
+        defer sr.deinit(self.alloc);
+        const text: []const u8 = if (sr.success) sr.output else (sr.err_msg orelse "Error: unknown error");
+        self.onToolOutput(name, text, sr.success);
+        self.tool_result_buf.appendSlice(self.alloc, "Tool ") catch {};
+        self.tool_result_buf.appendSlice(self.alloc, name) catch {};
+        self.tool_result_buf.appendSlice(self.alloc, " result:\n") catch {};
+        self.tool_result_buf.appendSlice(self.alloc, text) catch {};
+        self.tool_result_buf.appendSlice(self.alloc, "\n\n") catch {};
+    }
+
+    fn appendOffloadedIfLarge(self: *App, name: []const u8, text: []const u8) void {
+        if (text.len > tool_result_store_mod.default_max_inline_bytes) {
+            if (tool_result_store_mod.defaultStoreDir(self.alloc)) |dir| {
+                defer self.alloc.free(dir);
+                if (tool_result_store_mod.offloadIfLarge(self.alloc, self.io, dir, name, text, tool_result_store_mod.default_max_inline_bytes)) |off_val| {
+                    var off = off_val;
+                    defer off.deinit(self.alloc);
+                    self.tool_result_buf.appendSlice(self.alloc, off.text) catch {};
+                    return;
+                } else |_| {}
+            } else |_| {}
+        }
+        self.tool_result_buf.appendSlice(self.alloc, text) catch {};
     }
 
     fn promptPendingTool(self: *App) void {
@@ -2423,9 +2474,50 @@ pub const App = struct {
     }
 
     fn streamingSystemPrompt(self: *App) []const u8 {
-        if (self.rsi_full) |full| return full;
-        if (self.cache_loop) |cl| return cl.prefix.system_prompt;
-        return "";
+        if (self.sys_prompt_with_instr) |cached| return cached;
+        const base: []const u8 = if (self.rsi_full) |full| full else if (self.cache_loop) |cl| cl.prefix.system_prompt else "";
+        const instr = self.ensureProjectInstructions();
+        const full = if (instr.len > 0)
+            std.mem.concat(self.alloc, u8, &.{ base, "\n", instr }) catch return base
+        else
+            self.alloc.dupe(u8, base) catch return base;
+        self.sys_prompt_with_instr = full;
+        return full;
+    }
+
+    fn ensureProjectInstructions(self: *App) []const u8 {
+        if (self.instr_prompt) |p| return p;
+        const cwd_z = std.process.currentPathAlloc(self.io, self.alloc) catch return "";
+        defer self.alloc.free(cwd_z);
+        var home: ?[]const u8 = null;
+        if (std.c.getenv("HOME")) |h| home = std.mem.sliceTo(h, 0);
+        const instr = project_instructions_mod.collectStartup(self.alloc, self.io, cwd_z, home, .{}) catch return "";
+        self.instr_prompt = instr;
+        if (project_instructions_mod.Tracker.init(self.alloc, self.io, cwd_z)) |t| {
+            self.instr_tracker = t;
+        } else |_| {}
+        return instr;
+    }
+
+    fn appendNestedProjectInstructions(self: *App, name: []const u8, args: []const u8) void {
+        const is_file_tool = std.mem.eql(u8, name, "file_read") or
+            std.mem.eql(u8, name, "file_write") or
+            std.mem.eql(u8, name, "file_edit") or
+            std.mem.eql(u8, name, "glob") or
+            std.mem.eql(u8, name, "grep");
+        if (!is_file_tool) return;
+        _ = self.ensureProjectInstructions();
+        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, args, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const pv = parsed.value.object.get("path") orelse return;
+        if (pv != .string or pv.string.len == 0) return;
+        if (self.instr_tracker) |*tracker| {
+            if (tracker.instructionsForPath(self.alloc, pv.string, .{}) catch null) |extra| {
+                defer self.alloc.free(extra);
+                self.tool_result_buf.appendSlice(self.alloc, extra) catch {};
+            }
+        }
     }
 
     fn lastAssistantFailed(self: *const App) bool {
@@ -2537,6 +2629,8 @@ pub const App = struct {
         const base = if (self.cache_loop) |cl| cl.prefix.system_prompt else "You are Zeep, a helpful coding assistant.";
         const full = std.mem.concat(self.alloc, u8, &.{ base, "\n", eng.current.system_prompt }) catch return;
         self.rsi_full = full;
+        if (self.sys_prompt_with_instr) |old| self.alloc.free(old);
+        self.sys_prompt_with_instr = null;
         if (self.cache_loop) |cl| cl.prefix.system_prompt = full;
     }
 

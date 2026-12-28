@@ -3,14 +3,26 @@
 //! This file is the build root so all subdirectories (ui, dispatch, net,
 //! cache, utils, storage, tools, etc.) share one module namespace.
 //!
+//! `zeepseek ask [flags] <prompt>` runs a non-interactive one-shot request.
 //! `zeepseek --serve [port]` runs the embedded HTTP server instead of the TUI.
 //! The default port is 8787.
 
 const std = @import("std");
 const app = @import("ui/app.zig");
 const serve_http = @import("serve_http.zig");
+const ask_cli = @import("cli/ask.zig");
+const cli_bridge = @import("cli_bridge.zig");
 
 pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "ask")) {
+        cli_bridge.installBridge(init.io);
+        const code = ask_cli.run(init.gpa, init.io, args[2..]) catch |err| {
+            std.debug.print("error: ask failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        std.process.exit(code);
+    }
     if (try servePort(init)) |port| {
         var server = try serve_http.HttpServer.init(init.gpa, port);
         errdefer server.deinit();

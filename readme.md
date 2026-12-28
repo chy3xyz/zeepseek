@@ -17,3 +17,28 @@ zdoc docs --title Zeepseek
 ```
 
 `zeepseek --serve [port]` listens on port 8787 instead of opening the terminal UI.
+
+## Non-interactive `ask` (scripts and CI)
+
+```bash
+# Prints only the final answer on stdout when piped; progress on stderr
+./zig-out/bin/zeepseek ask "explain this repository"
+
+# Structured JSON output with token usage and tool calls
+./zig-out/bin/zeepseek ask --json "summarize recent changes" | jq -r .final_output
+
+# Continue the most recent saved ask session
+./zig-out/bin/zeepseek ask --resume last "now add tests"
+```
+
+Exit codes: `0` success, `1` request failure or max steps exceeded, `2` usage error.
+
+Permissions in `ask`:
+- Read-only tools (`file_read`, `glob`, `grep`, `git_status`, `git_log`, `git_diff`, `web_search`, `web_scrape`) and ultra-safe shell commands (`ls`, `pwd`, `git status`, plain `echo`) run directly.
+- In default `auto` mode, other actions are checked against optional rules in `~/.zeepseek/permissions.json` and then a model safety review (`reviewer` model, configurable via `ZEEPSEEK_REVIEW_MODEL`, checked twice with verbatim quote proof). Held actions return feedback to the agent rather than blocking.
+- Use `--full-access` to allow all tool calls, `--ask` to only allow allowlisted read-only actions, or `--no-review` to disable model review.
+
+## Project instructions and large tool results
+
+- Zeepseek loads `~/.zeepseek/AGENTS.md` and workspace `AGENTS.md` files automatically. Nested subdirectory `AGENTS.md` files load once when a file tool first touches that directory.
+- Tool outputs larger than 8 KiB are stored in `~/.zeepseek/tool_results/` with a preview and id; retrieve or search them via `read_tool_result`.

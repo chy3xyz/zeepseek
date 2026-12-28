@@ -59,6 +59,13 @@ const _tool_process = @import("tools/process.zig");
 const _side_git = @import("workspace/side_git.zig");
 const _skills_installer = @import("skills/installer.zig");
 const _host_io = @import("utils/host_io.zig");
-
-
-
+const _project_instructions = @import("utils/project_instructions.zig");
+const _tool_result_store = @import("tools/tool_result_store.zig");
+const _permission_rules = @import("utils/permission_rules.zig");
+const _action_reviewer = @import("utils/action_reviewer.zig");
+const _toolbox = @import("utils/toolbox.zig");
+const _agent_profiles = @import("agent/profiles.zig");
+const _mcp_client = @import("mcp/client.zig");
+const _mcp_stdio_transport = @import("mcp/stdio_transport.zig");
+const _cli_ask = @import("cli/ask.zig");
+const _cli_bridge = @import("cli_bridge.zig");

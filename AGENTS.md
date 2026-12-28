@@ -207,6 +207,10 @@ The DeepSeek API key is resolved in this order:
 | Data | Location |
 |------|----------|
 | Session files | `~/.zeepseek/sessions/` |
+| Non-interactive `ask` sessions | `~/.zeepseek/ask_sessions/` |
+| Offloaded large tool results | `~/.zeepseek/tool_results/` (`<id>.txt`) |
+| Optional permission rules file | `~/.zeepseek/permissions.json` (`{"rules":[{"tool","pattern","mode"}]}`) |
+| User-level instructions / agent profiles | `~/.zeepseek/AGENTS.md`, `~/.zeepseek/agents/<name>/` |
 | KV store data | `.zeepseek_data/` (relative to CWD) or configurable via `StoreOptions` |
 
 ### Environment Variables
@@ -214,6 +218,8 @@ The DeepSeek API key is resolved in this order:
 | Variable | Effect |
 |----------|--------|
 | `DEEPSEEK_API_KEY` | Default API key |
+| `ZEEPSEEK_ENDPOINT` | Override base endpoint for `ask` and safety reviewer (useful for custom proxies/tests) |
+| `ZEEPSEEK_REVIEW_MODEL` | Model used by the `auto`-mode safety reviewer (default `deepseek-chat`) |
 | `ZEEPSEEK_CACHE_MAX_HOT` | Hot cache entry limit |
 | `ZEEPSEEK_CACHE_MAX_COLD` | Cold cache entry limit |
 | `ZEEPSEEK_CACHE_TTL` | Default cache TTL in seconds |
@@ -266,6 +272,20 @@ These are slash commands available in the TUI input area:
 | `/status` | Show context usage and budget |
 | `/new` | Start a fresh session |
 
+### Non-interactive CLI (`zeepseek ask`)
+
+`src/main.zig` dispatches `zeepseek ask [flags] <prompt>` to `src/cli/ask.zig` (non-streaming chat completions with OpenAI-compatible `tools`, `tool_choice:"auto"`). `src/cli_bridge.zig` bridges tools, `read_tool_result` result offloading, and model safety review into `ask`.
+
+- Prompt from arguments (after `--` for leading dashes) or stdin when omitted.
+- Flags: `--json`, `--quiet`, `--no-save`, `--resume <id|last>`, `--model <m>`, `--endpoint <url>`, `--system <text>`, `--permission-mode ask|auto|full-access` (`--ask`/`--auto`/`--full-access`), `--no-review`, `--max-steps <n>`, `--max-tokens <n>`.
+- Exit codes: `0` success, `1` request failure / max-steps exceeded / missing API key, `2` usage error, `130`/`143` signals.
+- Permissions: read-only tools run automatically; other tools need `--full-access`, OR in default `auto` mode pass `permission_rules` (`~/.zeepseek/permissions.json`) and `action_reviewer` model review (quote proof + second confirmation; held actions return feedback to the model instead of blocking).
+
+### Project `AGENTS.md` and Large Tool Results (TUI)
+
+- `src/utils/project_instructions.zig` loads `~/.zeepseek/AGENTS.md` and workspace `AGENTS.md` files into the system prompt once (cached, prefix-stable for prompt caching). Nested subdirectory `AGENTS.md` files are loaded once on first file-tool access and appended to that tool result (not mutating the system prompt prefix).
+- `src/tools/tool_result_store.zig` offloads tool outputs >8 KiB to `~/.zeepseek/tool_results/` (preview + handle in context) and serves the `read_tool_result` tool (`id`, `query`, `offset`, `limit`; ids validated `[a-zA-Z0-9_-]`).
+
 ---
 
 ## File Reference
@@ -276,7 +296,13 @@ These are slash commands available in the TUI input area:
 | `build.zig.zon` | Package manifest — dependency URLs and hashes |
 | `src/zeepseek_c.h` | C header for `translateC` (POSIX + sandbox APIs) |
 | `src/test_runner.zig` | Aggregates all inline tests for `zig build test` |
-| `src/ui/app.zig` | **Main entry point** — root Model, Update, View |
+| `src/main.zig` | Process entry point — dispatches `ask`, `--serve`, or TUI |
+| `src/ui/app.zig` | TUI root Model, Update, View |
+| `src/cli/ask.zig` + `src/cli_bridge.zig` | Non-interactive agent loop and bridges to tools/reviewer |
+| `src/utils/project_instructions.zig`, `src/utils/permission_rules.zig`, `src/utils/action_reviewer.zig` | Project AGENTS.md loading, permission rule engine, model safety review |
+| `src/utils/toolbox.zig` | Prompt-cache-friendly on-demand capability menu (`open`/`search`) |
+| `src/agent/profiles.zig` | Declarative agent profiles (`profile.json` + `prompt.md`) |
+| `src/mcp/client.zig` + `src/mcp/stdio_transport.zig` | MCP JSON-RPC 2.0 client (NDJSON stdio) and child-process transport |
 | `readme.md` | Human-facing quick-start guide |
 | `docs/ARCHITECTURE.md` | High-level architecture diagram and layer descriptions |
 

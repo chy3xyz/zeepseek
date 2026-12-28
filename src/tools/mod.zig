@@ -49,59 +49,69 @@ pub const ExecutionEvent = union(enum) {
 
 /// Parse JSON arguments into a string hashmap for easy access.
 /// Caller must free the returned HashMap.
+/// Parse JSON arguments into a string hashmap for easy access.
+/// Values are properly JSON-unescaped (`\n`, `\"`, `\uXXXX`, etc.) via `std.json`.
+/// Ownership: each entry stores key+value in one contiguous allocation;
+/// release the map with `freeArgs` (never free `map.get(...)` directly).
 pub fn parseArgs(alloc: std.mem.Allocator, json_args: []const u8) !std.StringHashMap([]const u8) {
     var map = std.StringHashMap([]const u8).init(alloc);
+    var blocks = std.ArrayList([]u8).empty;
+    defer blocks.deinit(alloc);
     errdefer {
-        var it = map.iterator();
-        while (it.next()) |entry| {
-            alloc.free(entry.value_ptr.*);
-        }
+        for (blocks.items) |b| alloc.free(b);
         map.deinit();
     }
 
-    // Simple JSON string-value extractor for flat objects
-    var i: usize = 0;
-    while (i < json_args.len) : (i += 1) {
-        if (json_args[i] != '"') continue;
-        i += 1;
-        const key_start = i;
-        while (i < json_args.len and json_args[i] != '"') : (i += 1) {
-            if (json_args[i] == '\\' and i + 1 < json_args.len) i += 1;
-        }
-        const key = json_args[key_start..i];
-        if (i >= json_args.len) break;
-        i += 1;
-
-        // Skip to colon
-        while (i < json_args.len and json_args[i] != ':') : (i += 1) {}
-        if (i >= json_args.len) break;
-        i += 1;
-        while (i < json_args.len and (json_args[i] == ' ' or json_args[i] == '\t')) : (i += 1) {}
-
-        if (i >= json_args.len) break;
-
-        var value: []const u8 = "";
-        if (json_args[i] == '"') {
-            i += 1;
-            const val_start = i;
-            while (i < json_args.len and json_args[i] != '"') : (i += 1) {
-                if (json_args[i] == '\\' and i + 1 < json_args.len) i += 1;
+    const trimmed = std.mem.trim(u8, json_args, " \t\r\n");
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch blk: {
+        // Tolerate models wrapping JSON in ```json ... ``` fences.
+        var unfenced = trimmed;
+        if (std.mem.startsWith(u8, unfenced, "```")) {
+            if (std.mem.indexOfScalar(u8, unfenced, '\n')) |nl| {
+                unfenced = std.mem.trim(u8, unfenced[nl + 1 ..], " \t\r\n");
+                if (std.mem.endsWith(u8, unfenced, "```")) unfenced = unfenced[0 .. unfenced.len - 3];
             }
-            value = try alloc.dupe(u8, json_args[val_start..i]);
-            if (i < json_args.len) i += 1;
-        } else if (json_args[i] == 't' or json_args[i] == 'f') {
-            // boolean
-            const bool_start = i;
-            while (i < json_args.len and std.ascii.isAlphabetic(json_args[i])) : (i += 1) {}
-            value = try alloc.dupe(u8, json_args[bool_start..i]);
-        } else if (json_args[i] == '-' or std.ascii.isDigit(json_args[i])) {
-            // number
-            const num_start = i;
-            while (i < json_args.len and (std.ascii.isDigit(json_args[i]) or json_args[i] == '.' or json_args[i] == '-')) : (i += 1) {}
-            value = try alloc.dupe(u8, json_args[num_start..i]);
+        }
+        break :blk std.json.parseFromSlice(std.json.Value, alloc, unfenced, .{}) catch return error.InvalidArguments;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidArguments;
+
+    var it = parsed.value.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+
+        var val_bytes: []const u8 = "";
+        var temp_val: ?[]u8 = null;
+        defer if (temp_val) |tv| alloc.free(tv);
+        switch (val) {
+            .string => |s| val_bytes = s,
+            .integer => |n| {
+                temp_val = try std.fmt.allocPrint(alloc, "{d}", .{n});
+                val_bytes = temp_val.?;
+            },
+            .float => |f| {
+                temp_val = try std.fmt.allocPrint(alloc, "{d}", .{f});
+                val_bytes = temp_val.?;
+            },
+            .bool => |b| val_bytes = if (b) "true" else "false",
+            .null => val_bytes = "",
+            .object, .array => {
+                temp_val = std.json.Stringify.valueAlloc(alloc, val, .{}) catch return error.InvalidArguments;
+                val_bytes = temp_val.?;
+            },
+            else => val_bytes = "",
         }
 
-        try map.put(key, value);
+        const block = try alloc.alloc(u8, key.len + val_bytes.len);
+        @memcpy(block[0..key.len], key);
+        @memcpy(block[key.len..], val_bytes);
+        blocks.append(alloc, block) catch |err| {
+            alloc.free(block);
+            return err;
+        };
+        try map.put(block[0..key.len], block[key.len..]);
     }
 
     return map;
@@ -110,7 +120,10 @@ pub fn parseArgs(alloc: std.mem.Allocator, json_args: []const u8) !std.StringHas
 pub fn freeArgs(alloc: std.mem.Allocator, map: *std.StringHashMap([]const u8)) void {
     var it = map.iterator();
     while (it.next()) |entry| {
-        alloc.free(entry.value_ptr.*);
+        const k = entry.key_ptr.*;
+        const v = entry.value_ptr.*;
+        const start: [*]const u8 = v.ptr - k.len;
+        alloc.free(start[0 .. k.len + v.len]);
     }
     map.deinit();
 }
@@ -167,6 +180,12 @@ pub fn describeToolCall(alloc: std.mem.Allocator, call: ToolCall) ![]const u8 {
     if (std.mem.eql(u8, call.name, "web_scrape")) {
         const url = map.get("url") orelse "(unknown)";
         return std.fmt.allocPrint(alloc, "Fetch URL: {s}", .{url});
+    }
+    if (std.mem.eql(u8, call.name, "read_tool_result")) {
+        const id = map.get("id") orelse "";
+        if (id.len > 0) return std.fmt.allocPrint(alloc, "Read stored tool result {s}", .{id});
+        const q = map.get("query") orelse "";
+        return std.fmt.allocPrint(alloc, "Search stored tool results for '{s}'", .{q});
     }
 
     return std.fmt.allocPrint(alloc, "{s}({s})", .{ call.name, call.arguments });
@@ -251,4 +270,14 @@ test "describeToolCall shell" {
     });
     defer alloc.free(desc);
     try std.testing.expectEqualSlices(u8, "Run shell command: ls -la", desc);
+}
+
+test "parseArgs unescapes newlines, quotes, unicode and supports numbers" {
+    const alloc = std.testing.allocator;
+    var map = try parseArgs(alloc, "{\"content\":\"line1\\nline2 \\\"quoted\\\" \\u4e2d\\u6587\",\"count\":42,\"flag\":true}");
+    defer freeArgs(alloc, &map);
+
+    try std.testing.expectEqualStrings("line1\nline2 \"quoted\" 中文", map.get("content").?);
+    try std.testing.expectEqualStrings("42", map.get("count").?);
+    try std.testing.expectEqualStrings("true", map.get("flag").?);
 }

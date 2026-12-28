@@ -39,10 +39,12 @@ pub const RunResult = struct {
     output: []u8,
     steps: usize,
     tool_calls: usize,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
 
     pub fn deinit(self: *RunResult, alloc: std.mem.Allocator) void {
         alloc.free(self.output);
-        self.* = .{ .success = false, .output = &.{}, .steps = 0, .tool_calls = 0 };
+        self.* = .{ .success = false, .output = &.{}, .steps = 0, .tool_calls = 0, .input_tokens = 0, .output_tokens = 0 };
     }
 };
 
@@ -271,6 +273,8 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
     try messages.append(arena, try buildMessageJson(arena, "user", opts.task));
 
     var steps: usize = 0;
+    var in_tok: u64 = 0;
+    var out_tok: u64 = 0;
     var tool_count: usize = 0;
     var empty_streak: usize = 0;
     var sent_continue_once = false;
@@ -284,11 +288,22 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
                 .success = false,
                 .output = try std.fmt.allocPrint(alloc, "Subagent request failed: {s}", .{@errorName(err)}),
                 .steps = steps,
-                .tool_calls = tool_count,
+                .tool_calls = tool_count, .input_tokens = in_tok, .output_tokens = out_tok,
             };
         };
         defer alloc.free(raw_resp);
         steps += 1;
+        if (std.json.parseFromSlice(std.json.Value, arena, raw_resp, .{})) |up| {
+            if (up.value == .object) {
+                if (up.value.object.get("usage")) |uv| {
+                    if (uv == .object) {
+                        if (uv.object.get("prompt_tokens")) |pv| if (pv == .integer and pv.integer >= 0) { in_tok += @intCast(pv.integer); };
+                        if (uv.object.get("completion_tokens")) |cv| if (cv == .integer and cv.integer >= 0) { out_tok += @intCast(cv.integer); };
+                    }
+                }
+            }
+            up.deinit();
+        } else |_| {}
 
         const parsed = std.json.parseFromSlice(std.json.Value, arena, raw_resp, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -297,7 +312,7 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
                     .success = false,
                     .output = try alloc.dupe(u8, "Subagent failed to parse model response JSON"),
                     .steps = steps,
-                    .tool_calls = tool_count,
+                    .tool_calls = tool_count, .input_tokens = in_tok, .output_tokens = out_tok,
                 };
             },
         };
@@ -393,7 +408,7 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
                     .success = true,
                     .output = try alloc.dupe(u8, text),
                     .steps = steps,
-                    .tool_calls = tool_count,
+                    .tool_calls = tool_count, .input_tokens = in_tok, .output_tokens = out_tok,
                 };
             }
         }
@@ -404,7 +419,7 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
                 .success = false,
                 .output = try alloc.dupe(u8, "Subagent received repeated empty responses from model"),
                 .steps = steps,
-                .tool_calls = tool_count,
+                .tool_calls = tool_count, .input_tokens = in_tok, .output_tokens = out_tok,
             };
         }
         if (!sent_continue_once) {
@@ -417,7 +432,7 @@ pub fn runWithCallbacks(alloc: std.mem.Allocator, io: std.Io, profile: *const Pr
         .success = false,
         .output = try alloc.dupe(u8, "Subagent exceeded max steps without final answer"),
         .steps = steps,
-        .tool_calls = tool_count,
+        .tool_calls = tool_count, .input_tokens = in_tok, .output_tokens = out_tok,
     };
 }
 

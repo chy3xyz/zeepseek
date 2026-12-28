@@ -71,6 +71,10 @@ test {
     _ = @import("cli/shell.zig");
     _ = @import("cli/line_editor.zig");
     _ = @import("cli/chat_stream.zig");
+    _ = @import("swarm/journal.zig");
+    _ = @import("swarm/engine.zig");
+    _ = @import("swarm/templates.zig");
+    _ = @import("swarm_bridge.zig");
     _ = @import("cli_bridge.zig");
     _ = @import("mcp/manager.zig");
     _ = @import("toolbox_catalog.zig");

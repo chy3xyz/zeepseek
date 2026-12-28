@@ -21,12 +21,15 @@ pub const ExecToolFn = *const fn (alloc: std.mem.Allocator, cwd: []const u8, nam
 pub const ReviewFn = *const fn (alloc: std.mem.Allocator, io: std.Io, action_desc: []const u8, evidence: []const u8) anyerror!?[]u8;
 pub const CopyFn = *const fn (alloc: std.mem.Allocator, io: std.Io, text: []const u8) anyerror!void;
 pub const DoctorFn = *const fn (alloc: std.mem.Allocator, io: std.Io, model: []const u8, endpoint: []const u8) anyerror![]u8;
+pub const SwarmFn = *const fn (alloc: std.mem.Allocator, io: std.Io, args_json: []const u8, perm_mode: []const u8) anyerror![]u8;
 
 pub const Hooks = struct {
     exec_tool_fn: ExecToolFn = ask_mod.defaultExecTool,
     review_fn: ?ReviewFn = null,
     copy_fn: ?CopyFn = null,
     doctor_fn: ?DoctorFn = null,
+    swarm_fn: ?SwarmFn = null,
+    before_tool_batch: ?*const fn (mode: []const u8) void = null,
     /// Full JSON array of tools for the LLM (built-in + MCP + toolbox + subagent).
     tools_json: ?[]const u8 = null,
 };
@@ -172,6 +175,7 @@ pub const SlashCmd = union(enum) {
     save: []const u8,
     load: []const u8,
     permissions: []const u8,
+    swarm: []const u8,
     unknown: []const u8,
 };
 
@@ -201,6 +205,7 @@ pub fn parseSlashCommand(input: []const u8) SlashCmd {
     if (std.mem.eql(u8, cmd, "save")) return .{ .save = rest };
     if (std.mem.eql(u8, cmd, "load")) return .{ .load = rest };
     if (std.mem.eql(u8, cmd, "permissions")) return .{ .permissions = rest };
+    if (std.mem.eql(u8, cmd, "swarm")) return .{ .swarm = rest };
     return .{ .unknown = cmd };
 }
 
@@ -280,7 +285,7 @@ fn isSafeName(name: []const u8) bool {
 
 const SlashCommands = [_][]const u8{
     "/help", "/exit", "/clear", "/new", "/model", "/think", "/status",
-    "/compact", "/copy", "/doctor", "/apikey", "/save", "/load", "/permissions",
+    "/compact", "/copy", "/doctor", "/apikey", "/save", "/load", "/permissions", "/swarm",
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -915,6 +920,63 @@ pub const Shell = struct {
                 writeRaw(m);
                 return false;
             },
+            .swarm => |sargs| {
+                const arg = std.mem.trim(u8, sargs, " \t\r\n");
+                if (arg.len == 0 or std.mem.eql(u8, arg, "list")) {
+                    const sfn = self.hooks.swarm_fn;
+                    _ = sfn;
+                    writeRaw(Ansi.bold ++ "内置 Swarm 工作流模板" ++ Ansi.reset ++ "\n");
+                    writeRaw("  code-review <文件/目录或 diff 范围>   4 个视角并行代码审查 + 汇总去重\n");
+                    writeRaw("  research <主题>                       多角度并行调研 + 综合报告\n");
+                    writeRaw("  module-audit <模块/目录>              内存/并发/错误处理/测试四线并行审计\n");
+                    writeRaw("  feature-design <功能主题>             架构与风险双方案并行设计\n");
+                    writeRaw("  quick-scan <目录范围>                 快速只读检查（3 路并行）\n\n");
+                    writeRaw("用法：/swarm code-review src/cli\n也可以直接用自然语言让我调用 swarm 工具（支持自定义并行计划与 run_id 断点续跑）。\n\n");
+                    return false;
+                }
+                // Split template name and rest as scope/topic argument
+                var it = std.mem.tokenizeAny(u8, arg, " \t");
+                const tname = it.next() orelse "";
+                const rest_pos = std.mem.indexOf(u8, arg, tname).?;
+                const target = std.mem.trim(u8, arg[rest_pos + tname.len ..], " \t");
+                const sfn = self.hooks.swarm_fn orelse {
+                    writeRaw(Ansi.yellow ++ "swarm 功能未启用。" ++ Ansi.reset ++ "\n\n");
+                    return false;
+                };
+                // Build JSON args via std.json to safely escape target text
+                const VarsObj = struct { scope: []const u8, topic: []const u8 };
+                const ArgsObj = struct { template: []const u8, vars: VarsObj };
+                const args_json = std.json.Stringify.valueAlloc(self.alloc, ArgsObj{
+                    .template = tname,
+                    .vars = .{ .scope = target, .topic = target },
+                }, .{}) catch return false;
+                defer self.alloc.free(args_json);
+
+                writeRaw(Ansi.cyan ++ "▸ 启动 Swarm 工作流：" ++ Ansi.reset);
+                writeRaw(tname);
+                if (target.len > 0) {
+                    writeRaw(" — ");
+                    writeRaw(target);
+                }
+                writeRaw("\n");
+                const out = sfn(self.alloc, self.io, args_json, self.permission_mode) catch |err| {
+                    const m = std.fmt.allocPrint(self.alloc, Ansi.red ++ "Swarm 执行失败：{s}" ++ Ansi.reset ++ "\n\n", .{@errorName(err)}) catch return false;
+                    defer self.alloc.free(m);
+                    writeRaw(m);
+                    return false;
+                };
+                defer self.alloc.free(out);
+                writeRaw("\n");
+                writeRaw(out);
+                writeRaw("\n\n");
+                // Record final deliverable into conversation context so follow-up questions can reference it
+                const note = std.fmt.allocPrint(self.alloc, "用户运行了 Swarm 工作流 {s}，最终汇总报告如下：\n\n{s}", .{ tname, out }) catch return false;
+                defer self.alloc.free(note);
+                if (buildTextMessageJson(self.alloc, "assistant", note)) |mjson| {
+                    self.addMessage(mjson) catch self.alloc.free(mjson);
+                } else |_| {}
+                return false;
+            },
             .permissions => |p| {
                 if (p.len == 0) {
                     const m = std.fmt.allocPrint(self.alloc, "当前权限模式：{s}（可选：ask / auto / full-access；用法：/permissions <mode>）\n\n", .{self.permission_mode}) catch return false;
@@ -1113,6 +1175,7 @@ pub const Shell = struct {
     }
 
     fn executeToolBatch(self: *Shell, calls: []const cs.ToolCall) !void {
+        if (self.hooks.before_tool_batch) |f| f(self.permission_mode);
         for (calls) |tc| {
             const summary = try formatToolSummary(self.alloc, tc.name, tc.arguments);
             defer self.alloc.free(summary);
@@ -1400,6 +1463,7 @@ test "parseSlashCommand covers all commands and fallbacks" {
     try std.testing.expectEqualStrings("s1", parseSlashCommand("/save s1").save);
     try std.testing.expectEqualStrings("last", parseSlashCommand("/load last").load);
     try std.testing.expectEqualStrings("ask", parseSlashCommand("/permissions ask").permissions);
+    try std.testing.expectEqualStrings("code-review src", parseSlashCommand("/swarm code-review src").swarm);
     try std.testing.expectEqualStrings("foobar", parseSlashCommand("/foobar arg").unknown);
 }
 

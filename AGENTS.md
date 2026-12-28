@@ -258,6 +258,16 @@ Before destructive tool operations, the workspace is snapshotted in a hidden git
 
 ---
 
+## Multi-Agent Swarm (SwarmFlow-style)
+
+Deterministic multi-agent orchestration (inspired by jiuwenswarm SwarmFlow: control flow stays in code, not ad-hoc agent messaging):
+
+- `swarm` tool (available in both inline shell and `zeepseek ask`): accepts `template` + `vars` OR a custom `plan` JSON (`{name, budget_tokens, max_concurrency, steps:[{kind:"parallel"|"agent", ...}]}`), plus optional `budget_tokens`, `run_id`, `resume`.
+- Execution semantics: parallel steps spawn bounded threads (`max_concurrency` 1..16, per-step fan-out cap 32); a failing task is isolated (omitted by `compact` default) and never cancels siblings. Prompts support `{{results}}` / `{{prev}}` substitution from the prior step. Only the final step's deliverable (`final_output`) is returned to the caller.
+- Journal & resume: each run writes `~/.zeepseek/swarm_runs/<run_id>/journal.jsonl`. Node cache keys are deterministic plan positions (`s<step>:<id>` / `s<step>:p<i>:<task_id>`) + input hash `sig` (computed after `{{results}}` substitution). On resume with the same `run_id`, cached nodes skip model calls; changed prompts or changed upstream outputs only recompute affected downstream nodes.
+- Two-level budgets: session (`BudgetLedger`) and workflow (`budget_tokens`) ledgers checked at call entry; already-paid finished calls are still journaled and charged. Budget exhaustion returns top token-consuming phases and the `run_id` for resume.
+- Inline shell slash command: `/swarm` lists templates; `/swarm <template> <scope-or-topic>` runs a template directly and prints the deliverable into scrollback. Progress lines go to stderr so `ask --json` stdout remains pure JSON.
+
 ## Key Commands Inside the App
 
 ### Default Inline Shell (`zeepseek`)
@@ -317,6 +327,10 @@ Additional tools wired into `ask` via `cli_bridge.installAskCapabilities` (TUI d
 | `src/cli/shell.zig` | **Default interactive UI** — fx-style inline scrollback shell |
 | `src/cli/chat_stream.zig` | Streaming SSE client with `tools` enabled (`streamChat`, `SseAccumulator`) |
 | `src/cli/line_editor.zig` | Raw-mode single-line editor + `RawMode` termios guard |
+| `src/swarm/journal.zig` | Swarm WAL replay cache (`Journal`, JSONL) + two-level `BudgetGuard`/`BudgetLedger` with phase token stats |
+| `src/swarm/engine.zig` | Deterministic multi-agent workflow engine (`parallel`/`agent` steps, failure isolation, fan-out & budget gates, resume cache) |
+| `src/swarm/templates.zig` | Built-in workflow plan templates (`code-review`, `research`, `module-audit`, `feature-design`, `quick-scan`) |
+| `src/swarm_bridge.zig` | Connects `engine` workers to `profile_runner`, exposes `swarm` tool |
 | `src/cli/ask.zig` + `src/cli_bridge.zig` | Non-interactive agent loop and bridges to tools/reviewer |
 | `src/utils/project_instructions.zig`, `src/utils/permission_rules.zig`, `src/utils/action_reviewer.zig` | Project AGENTS.md loading, permission rule engine, model safety review |
 | `src/utils/toolbox.zig` | Prompt-cache-friendly on-demand capability menu (`open`/`search`) |

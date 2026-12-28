@@ -15,7 +15,7 @@ Like `fx`, the default interface prints directly into your terminal's native scr
 - **Streaming + thinking**: replies stream token-by-token; reasoning (`thinking`) prints in dim gray in real time. Press `Esc` or `Ctrl+C` during streaming to interrupt.
 - **Tools and permissions**: `ask`/`auto`/`full-access` permission modes (default `auto` uses permission rules + model safety review; `/permissions <mode>` switches). MCP tools from `mcp.json`, `toolbox` skills, and profile subagents work here too.
 - **Editing**: `Enter` sends, `Alt+Enter` or `Ctrl+J` adds a line, `↑`/`↓` recall history, `Tab` completes `/` commands, `Ctrl+C` on empty prompt clears / double-press quits, `Ctrl+D` quits.
-- **Slash commands**: `/help`, `/model`, `/think`, `/permissions`, `/compact`, `/copy`, `/status`, `/doctor`, `/save`, `/load`, `/clear`, `/new`, `/apikey`, `/exit`.
+- **Slash commands**: `/help`, `/model`, `/think`, `/permissions`, `/swarm`, `/compact`, `/copy`, `/status`, `/doctor`, `/save`, `/load`, `/clear`, `/new`, `/apikey`, `/exit`.
 - **Resume**: `zeepseek -c` (or `--continue`) resumes the latest session.
 - Legacy full-screen TUI remains available as `zeepseek --tui`.
 
@@ -63,3 +63,12 @@ Permissions in `ask`:
   ```
   In `zeepseek ask`, their tools appear as `mcp__<server>__<tool>` (calls in `auto` mode pass safety review or permission rules).
 - **Subagents**: `ask` exposes a `subagent` tool that runs a bounded subagent loop with a profile from `~/.zeepseek/agents/<name>/` (`profile.json` + `prompt.md`) or `.zeepseek/agents/<name>/`. Profiles restrict tools (`tools`, `*`, `!name`), tighten permission mode, and append or replace the system prompt.
+
+## Multi-agent Swarm workflows
+
+Zeepseek includes a deterministic workflow engine (`src/swarm/engine.zig`) for running parallel specialist agents plus a synthesis step, inspired by SwarmFlow:
+
+- In chat, ask for a workflow or use `/swarm` to see built-in templates: `code-review`, `research`, `module-audit`, `feature-design`, `quick-scan`. Run one directly with e.g. `/swarm code-review src/cli` or ask in natural language (the model calls the `swarm` tool).
+- Custom plans are JSON with `steps` of kind `"parallel"` or `"agent"`. Use `{{results}}` in an agent prompt to include the previous step's outputs.
+- **Resumable**: every step's result is written to `~/.zeepseek/swarm_runs/<run_id>/journal.jsonl`. Re-running with `run_id` (or `resume: true`) replays completed unchanged nodes from disk without calling the model.
+- **Token budgets**: set `budget_tokens` to cap a run's token spend (tracked alongside session budgets). Runs that hit budget return the cause and `run_id` so you can resume later.

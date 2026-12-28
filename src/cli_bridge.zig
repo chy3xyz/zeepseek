@@ -18,6 +18,7 @@ const profile_runner = @import("agent/profile_runner.zig");
 
 var g_io: std.Io = undefined;
 var g_io_ready: bool = false;
+var g_current_perm_mode: []const u8 = "auto";
 
 // Process-lifetime capability holders for `ask` sessions (freed by cleanup).
 var g_alloc: ?std.mem.Allocator = null;
@@ -82,12 +83,14 @@ pub fn installAskCapabilities(alloc: std.mem.Allocator, io: std.Io) void {
         }
 
     // 3. Combine extra tool JSON items (comma-separated) for ask.buildRequestBody.
-    const extra = std.fmt.allocPrint(alloc, "{s}{s}{s}{s}{s}", .{
+    const extra = std.fmt.allocPrint(alloc, "{s}{s}{s}{s}{s}{s}{s}", .{
         if (mcp_items) |mi| mi else "",
         if (mcp_items != null) "," else "",
         toolbox_catalog.TOOLBOX_TOOL_SCHEMA,
         ",",
         SUBAGENT_TOOL_SCHEMA,
+        ",",
+        swarm_bridge.SWARM_TOOL_SCHEMA,
     }) catch return;
     g_extra_tools_items = extra;
     ask_mod.extra_tools_json_items = extra;
@@ -113,7 +116,7 @@ pub fn cleanupAskCapabilities() void {
     ask_mod.system_prompt_extra = null;
 }
 
-fn execToolBridge(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, args_json: []const u8) anyerror!ask_mod.ToolExecOut {
+pub fn execToolBridge(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, args_json: []const u8) anyerror!ask_mod.ToolExecOut {
     var threaded = std.Io.Threaded.init(alloc, .{ .argv0 = .empty, .environ = .empty });
     defer threaded.deinit();
     const io = if (g_io_ready) g_io else threaded.io();
@@ -133,6 +136,12 @@ fn execToolBridge(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, a
     }
     if (std.mem.eql(u8, name, "subagent")) {
         return execSubagentTool(alloc, io, cwd, args_json);
+    }
+    if (std.mem.eql(u8, name, "swarm")) {
+        const text = swarm_bridge.executeSwarmTool(alloc, io, args_json, g_current_perm_mode) catch |err| {
+            return .{ .success = false, .output = try std.fmt.allocPrint(alloc, "swarm execution failed: {s}", .{@errorName(err)}) };
+        };
+        return .{ .success = true, .output = text };
     }
 
     if (std.mem.eql(u8, name, "read_tool_result")) {
@@ -187,7 +196,7 @@ fn execToolBridge(alloc: std.mem.Allocator, cwd: []const u8, name: []const u8, a
     };
 }
 
-fn resolveReviewerApiKey(alloc: std.mem.Allocator, io: std.Io) !?[]u8 {
+pub fn resolveReviewerApiKey(alloc: std.mem.Allocator, io: std.Io) !?[]u8 {
     if (config_mod.resolveApiKey()) |k| {
         return try alloc.dupe(u8, k);
     } else |_| {}
@@ -442,6 +451,7 @@ test "tool schemas added by bridge are valid JSON objects" {
 }
 
 const shell_mod = @import("cli/shell.zig");
+const swarm_bridge = @import("swarm_bridge.zig");
 const clipboard_mod = @import("utils/clipboard.zig");
 const doctor_mod = @import("utils/doctor.zig");
 const instructions_mod = @import("utils/project_instructions.zig");
@@ -497,12 +507,23 @@ pub fn buildShellExtraInstructions(alloc: std.mem.Allocator, io: std.Io) []u8 {
     return parts.toOwnedSlice(alloc) catch alloc.dupe(u8, "") catch unreachable;
 }
 
+fn beforeBatchPerm(mode: []const u8) void {
+    g_current_perm_mode = mode;
+    swarm_bridge.setPermissionMode(mode);
+}
+
+fn shellSwarmBridge(alloc: std.mem.Allocator, io: std.Io, args: []const u8, perm_mode: []const u8) anyerror![]u8 {
+    return swarm_bridge.executeSwarmTool(alloc, io, args, perm_mode);
+}
+
 pub fn makeShellHooks(tools_json: ?[]const u8) shell_mod.Hooks {
     return .{
         .exec_tool_fn = execToolBridge,
         .review_fn = reviewBridge,
         .copy_fn = copyBridge,
         .doctor_fn = doctorBridge,
+        .swarm_fn = shellSwarmBridge,
+        .before_tool_batch = beforeBatchPerm,
         .tools_json = tools_json,
     };
 }
